@@ -71,6 +71,8 @@ pub struct RenderState {
     pub tex: Option<TextureRef>,
     /// ulx, uly, lrx, lry in pixels.
     pub scissor: [u32; 4],
+    /// The depth buffer: a fill into this address clears depth.
+    pub z_image: u32,
 }
 
 #[derive(Debug, Clone, PartialEq)]

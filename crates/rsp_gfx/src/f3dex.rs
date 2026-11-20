@@ -423,6 +423,7 @@ impl Rsp {
             fill: r.fill,
             tex,
             scissor: r.scissor,
+            z_image: r.z_image,
         }
     }
 }

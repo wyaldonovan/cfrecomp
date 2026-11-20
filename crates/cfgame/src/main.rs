@@ -3,6 +3,8 @@
 //! Headless: `cfgame --rom <path> --headless --frames <n> [--shot <png>]
 //! [--shot-every <k>] [--wav <path>] [--press <from>-<to>:<hexbits>]...`
 
+mod png;
+
 use n64rom::Rom;
 use n64rt::{Machine, PadState};
 use std::collections::HashSet;
@@ -97,6 +99,27 @@ fn main() -> ExitCode {
         eprintln!("cfgame: the window is not built yet; use --headless");
         return ExitCode::from(2);
     }
+    let mut gpu = if args.shot.is_some() {
+        match render::Headless::new(args.scale) {
+            Ok(h) => Some(h),
+            Err(e) => {
+                eprintln!("cfgame: screenshots need a GPU: {e}");
+                return ExitCode::from(1);
+            }
+        }
+    } else {
+        None
+    };
+    let shot_name = |frame: u64| -> String {
+        let base = args.shot.clone().unwrap_or_default();
+        match args.shot_every {
+            Some(_) => {
+                let (stem, ext) = base.rsplit_once('.').unwrap_or((&base, "png"));
+                format!("{stem}_{frame:05}.{ext}")
+            }
+            None => base,
+        }
+    };
     let started = std::time::Instant::now();
     let mut origins = HashSet::new();
     let mut origin_changes = 0u64;
@@ -122,6 +145,21 @@ fn main() -> ExitCode {
         }
         origins.insert(out.vi.origin);
         samples += out.samples.len();
+        if let Some(g) = gpu.as_mut() {
+            g.frame(&out.draws, &out.vi, &out.fb);
+            let last = f + 1 == args.frames;
+            let due = match args.shot_every {
+                Some(k) => (f + 1) % k.max(1) == 0 || last,
+                None => last,
+            };
+            if due {
+                let (w, h, rgba) = g.capture();
+                let name = shot_name(f + 1);
+                if let Err(e) = png::write(&name, w, h, &rgba) {
+                    eprintln!("cfgame: could not write {name}: {e}");
+                }
+            }
+        }
     }
     let secs = started.elapsed().as_secs_f64();
     println!("frames         {}", m.frame);
@@ -138,6 +176,6 @@ fn main() -> ExitCode {
     }
     println!("audio samples  {samples}");
     println!("pc             {:08X}", m.cpu.pc() as u32);
-    let _ = (&args.shot, args.shot_every, &args.wav, args.scale);
+    let _ = &args.wav;
     ExitCode::SUCCESS
 }

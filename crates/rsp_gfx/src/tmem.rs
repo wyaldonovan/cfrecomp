@@ -1,8 +1,10 @@
 //! TMEM: the RDP's 4 KB texture memory, its loads, and texel decoding.
 //!
-//! Odd texture rows are stored with their 32-bit halves swapped (64-bit
-//! halves for 32-bit texels), as the RDP stores them; decoding swaps them
-//! back. TLUT entries live in the upper half of TMEM, one per 8 bytes.
+//! Odd texture rows are stored with their 32-bit halves swapped, as the RDP
+//! stores them; decoding swaps them back. 32-bit texels are split as the RDP
+//! splits them: red/green in the lower 2 KB, blue/alpha at the same offset
+//! in the upper 2 KB, so a 32-bit row takes 2 bytes per texel per half.
+//! TLUT entries live in the upper half of TMEM, one per 8 bytes.
 
 use crate::{RdpState, Tile, TextureRef};
 use std::sync::Arc;
@@ -29,12 +31,21 @@ fn tile_key(t: &Tile, tlut: u32) -> TileKey {
     (t.format, t.size, t.line, t.tmem, t.palette, t.mask_s, t.mask_t, t.uls, t.ult, t.lrs, t.lrt, tlut)
 }
 
-fn odd_swap(size: u8) -> usize {
-    if size == 3 {
-        8
-    } else {
-        4
-    }
+/// Odd rows swap the 32-bit halves of each 64-bit word, for every texel size.
+const ODD_SWAP: usize = 4;
+
+/// Writes one 32-bit texel at low-half offset `a`: R,G low, B,A high.
+fn put32(tmem: &mut [u8], a: usize, px: [u8; 4]) {
+    let a = a & 0x7FF;
+    tmem[a] = px[0];
+    tmem[a + 1] = px[1];
+    tmem[0x800 | a] = px[2];
+    tmem[0x800 | (a + 1)] = px[3];
+}
+
+fn src4(rdram: &[u8], at: usize) -> [u8; 4] {
+    let b = |k: usize| rdram.get((at + k) & 0x7F_FFFF).copied().unwrap_or(0);
+    [b(0), b(1), b(2), b(3)]
 }
 
 /// Bytes `n` texels of `size` take.
@@ -98,7 +109,7 @@ pub fn decode_tile(tmem: &Tmem, tile: &Tile, tlut_mode: u32) -> (u32, u32, Vec<u
     let mut out = Vec::with_capacity((w * h * 4) as usize);
     for y in 0..h {
         let row = tile.tmem as usize * 8 + (y * tile.line) as usize * 8;
-        let swap = if y & 1 == 1 { odd_swap(tile.size) } else { 0 };
+        let swap = if y & 1 == 1 { ODD_SWAP } else { 0 };
         for x in 0..w as usize {
             let px: [u8; 4] = match (tile.format, tile.size) {
                 (_, 0) => {
@@ -139,8 +150,8 @@ pub fn decode_tile(tmem: &Tmem, tile: &Tile, tlut_mode: u32) -> (u32, u32, Vec<u
                     }
                 }
                 _ => {
-                    let a = (row + x * 4) ^ swap;
-                    [at(a), at(a + 1), at(a + 2), at(a + 3)]
+                    let a = ((row + x * 2) ^ swap) & 0x7FF;
+                    [at(a), at(a + 1), at(0x800 | a), at(0x800 | (a + 1))]
                 }
             };
             out.extend_from_slice(&px);
@@ -176,11 +187,27 @@ impl RdpState {
     /// counted by `dxt`, 1.11 fixed words per line) stored swapped.
     pub fn load_block(&mut self, rdram: &[u8], tile: usize, uls: u32, ult: u32, lrs: u32, dxt: u32) {
         let img = self.tex_image;
+        if std::env::var_os("CF_LOG_TEX").is_some() {
+            let t = self.tiles[tile & 7];
+            eprintln!(
+                "tex: block img fmt {} siz {} w {} | tile siz {} tmem {} line {} | uls {uls} ult {ult} lrs {lrs} dxt {dxt}",
+                img.format, img.size, img.width, t.size, t.tmem, t.line
+            );
+        }
         let texels = lrs.saturating_sub(uls) + 1;
         let bytes = texel_bytes(texels, img.size) as usize;
         let src = img.addr as usize + texel_bytes(ult * img.width + uls, img.size) as usize;
         let dst = self.tiles[tile & 7].tmem as usize * 8;
-        let swap = odd_swap(img.size);
+        if img.size == 3 {
+            for i in 0..texels as usize {
+                let line = ((i * 2 / 8) as u32).wrapping_mul(dxt) >> 11;
+                let x = if line & 1 == 1 { ODD_SWAP } else { 0 };
+                put32(&mut self.tmem.0, (dst + i * 2) ^ x, src4(rdram, src + i * 4));
+            }
+            self.touch_tmem();
+            return;
+        }
+        let swap = ODD_SWAP;
         for i in 0..bytes.div_ceil(8) {
             let line = (i as u32).wrapping_mul(dxt) >> 11;
             let x = if line & 1 == 1 { swap } else { 0 };
@@ -197,15 +224,26 @@ impl RdpState {
     pub fn load_tile(&mut self, rdram: &[u8], tile: usize, uls: u32, ult: u32, lrs: u32, lrt: u32) {
         let img = self.tex_image;
         let t = self.tiles[tile & 7];
+        if std::env::var_os("CF_LOG_TEX").is_some() {
+            eprintln!(
+                "tex: tile img fmt {} siz {} w {} | tile siz {} tmem {} line {} | {} {} {} {}",
+                img.format, img.size, img.width, t.size, t.tmem, t.line, uls >> 2, ult >> 2, lrs >> 2, lrt >> 2
+            );
+        }
         let (x0, y0) = (uls >> 2, ult >> 2);
         let width = (lrs >> 2).saturating_sub(x0) + 1;
         let height = (lrt >> 2).saturating_sub(y0) + 1;
         let row_bytes = texel_bytes(width, img.size) as usize;
-        let swap = odd_swap(img.size);
         for y in 0..height as usize {
             let src = img.addr as usize + texel_bytes((y0 + y as u32) * img.width + x0, img.size) as usize;
             let dst = t.tmem as usize * 8 + y * t.line as usize * 8;
-            let x = if y & 1 == 1 { swap } else { 0 };
+            let x = if y & 1 == 1 { ODD_SWAP } else { 0 };
+            if img.size == 3 {
+                for k in 0..width as usize {
+                    put32(&mut self.tmem.0, (dst + k * 2) ^ x, src4(rdram, src + k * 4));
+                }
+                continue;
+            }
             for k in 0..row_bytes {
                 let b = rdram.get((src + k) & 0x7F_FFFF).copied().unwrap_or(0);
                 self.tmem.0[((dst + k) ^ x) & 0xFFF] = b;
@@ -228,8 +266,9 @@ impl RdpState {
             width: w,
             height: h,
             rgba: Arc::new(rgba),
-            clamp_s: t.clamp_s,
-            clamp_t: t.clamp_t,
+            // Without a wrap mask the RDP does not wrap: it clamps.
+            clamp_s: t.clamp_s || t.mask_s == 0,
+            clamp_t: t.clamp_t || t.mask_t == 0,
             mirror_s: t.mirror_s,
             mirror_t: t.mirror_t,
             s_offset: t.uls as f32 / 4.0,

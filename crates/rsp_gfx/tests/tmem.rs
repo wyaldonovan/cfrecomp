@@ -31,10 +31,29 @@ fn rgba16() {
 }
 
 #[test]
-fn rgba32() {
-    let t = tmem_with(&[1, 2, 3, 4, 5, 6, 7, 8]);
+fn rgba32_is_split_across_the_two_tmem_halves() {
+    // Red/green in the low half, blue/alpha at the same offset + 0x800.
+    let mut t = tmem_with(&[1, 2, 5, 6]);
+    t.0[0x800..0x804].copy_from_slice(&[3, 4, 7, 8]);
     let (_, _, px) = decode_tile(&t, &tile(RGBA, B32, 2, 1, 1), 0);
     assert_eq!(px, vec![1, 2, 3, 4, 5, 6, 7, 8]);
+}
+
+#[test]
+fn load_tile_32bit_rows_use_half_width_lines() {
+    // A 4x2 RGBA32 image: one 64-bit word per row per half, as the game's
+    // own tiles describe it (line = width * 2 bytes / 8).
+    let mut rdram = vec![0u8; 0x10000];
+    for i in 0..8u8 {
+        rdram[0x1000 + i as usize * 4..0x1004 + i as usize * 4].copy_from_slice(&[i, i + 10, i + 20, 255]);
+    }
+    let mut rdp = RdpState::default();
+    rdp.tex_image = Image { addr: 0x1000, format: RGBA, size: B32, width: 4 };
+    rdp.tiles[7] = Tile { format: RGBA, size: B32, line: 1, ..Tile::default() };
+    rdp.load_tile(&rdram, 7, 0, 0, 3 << 2, 1 << 2);
+    let (_, _, px) = decode_tile(&rdp.tmem, &tile(RGBA, B32, 4, 2, 1), 0);
+    let want: Vec<u8> = (0..8u8).flat_map(|i| [i, i + 10, i + 20, 255]).collect();
+    assert_eq!(px, want);
 }
 
 #[test]

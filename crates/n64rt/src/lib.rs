@@ -31,6 +31,9 @@ pub struct FrameOut {
     pub vi: ViSnapshot,
     /// What each graphics task of this field drew, in order.
     pub draws: Vec<DrawList>,
+    /// The RDRAM framebuffer the VI scans out (320x240 at the VI's pixel
+    /// size), for frames no draw list covers.
+    pub fb: Vec<u8>,
     /// Interleaved L/R samples the game queued this field.
     pub samples: Vec<i16>,
     pub sample_rate: u32,
@@ -96,7 +99,13 @@ impl Machine {
         }
         self.frame += 1;
         let r = &self.bus.vi.regs;
+        let origin = (r[1] & 0x00FF_FFFF) as usize;
+        let width = (r[2] & 0xFFF).max(1) as usize;
+        let bpp = if r[0] & 3 == 3 { 4 } else { 2 };
+        let end = (origin + width * 240 * bpp).min(RDRAM_SIZE);
+        let fb = if r[0] & 3 != 0 && origin < end { self.bus.rdram[origin..end].to_vec() } else { Vec::new() };
         FrameOut {
+            fb,
             vi: ViSnapshot {
                 origin: r[1] & 0x00FF_FFFF,
                 width: r[2] & 0xFFF,
