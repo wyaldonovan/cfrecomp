@@ -1,14 +1,22 @@
 //! MIPS block -> Cranelift IR -> native code.
+//!
+//! Integer arithmetic and branches are emitted natively, on the guest
+//! registers in the `Cpu` struct; everything else calls the interpreter's
+//! `exec_one` through `helper_exec`. Natively run instructions do not tick
+//! time one by one: their count is settled with `Cpu::advance` (exact)
+//! before every helper call and at the end of the block.
 
 use crate::ctx::JitCtx;
 use crate::helpers;
+use cfinterp::Cpu;
 use cranelift_codegen::ir::condcodes::IntCC;
-use cranelift_codegen::ir::{types, AbiParam, InstBuilder, Signature};
+use cranelift_codegen::ir::{types, AbiParam, Block, InstBuilder, MemFlags, SigRef, Signature, Type, Value};
 use cranelift_codegen::settings::{self, Configurable};
 use cranelift_codegen::Context;
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{Linkage, Module};
+use std::mem::offset_of;
 use vr4300::{decode, Op};
 
 /// A compiled block: `extern "C" fn(*mut JitCtx)`.
@@ -48,16 +56,359 @@ pub fn block_shape(pc: u64, fetch: impl Fn(u64) -> Option<u32>) -> Vec<Insn> {
     out
 }
 
+/// Whether an instruction is emitted as native code (else: a helper call).
+pub fn emits_natively(word: u32) -> bool {
+    is_native_alu(&decode(word)) || is_native_branch(&decode(word))
+}
+
+fn is_native_alu(op: &Op) -> bool {
+    use Op::*;
+    matches!(
+        op,
+        Sll { .. } | Srl { .. } | Sra { .. } | Sllv { .. } | Srlv { .. } | Srav { .. } | Mfhi { .. } | Mthi { .. } | Mflo { .. }
+            | Mtlo { .. } | Dsllv { .. } | Dsrlv { .. } | Dsrav { .. } | Addu { .. } | Subu { .. } | And { .. } | Or { .. }
+            | Xor { .. } | Nor { .. } | Slt { .. } | Sltu { .. } | Daddu { .. } | Dsubu { .. } | Dsll { .. } | Dsrl { .. }
+            | Dsra { .. } | Dsll32 { .. } | Dsrl32 { .. } | Dsra32 { .. } | Addiu { .. } | Slti { .. } | Sltiu { .. } | Andi { .. }
+            | Ori { .. } | Xori { .. } | Lui { .. } | Daddiu { .. }
+    )
+}
+
+fn is_native_branch(op: &Op) -> bool {
+    use Op::*;
+    matches!(
+        op,
+        Beq { .. } | Bne { .. } | Blez { .. } | Bgtz { .. } | Beql { .. } | Bnel { .. } | Blezl { .. } | Bgtzl { .. } | Bltz { .. }
+            | Bgez { .. } | Bltzl { .. } | Bgezl { .. } | Bltzal { .. } | Bgezal { .. } | Bltzall { .. } | Bgezall { .. }
+            | J { .. } | Jal { .. } | Jr { .. } | Jalr { .. }
+    )
+}
+
 pub struct Compiler {
     module: JITModule,
     ctx: Context,
     fctx: FunctionBuilderContext,
     count: u64,
+    /// Instructions emitted natively / as helper calls, over all blocks.
+    pub native_insns: u64,
+    pub helper_insns: u64,
 }
 
 impl Default for Compiler {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// The IR builder for one block.
+struct Emit<'a> {
+    b: FunctionBuilder<'a>,
+    ptr: Type,
+    ctxv: Value,
+    cpu: Value,
+    exec: SigRef,
+    two: SigRef,
+    three: SigRef,
+    exit: Block,
+}
+
+const fn gpr_off(r: u8) -> i32 {
+    (offset_of!(Cpu, gpr) + 8 * r as usize) as i32
+}
+
+impl Emit<'_> {
+    fn rd(&mut self, r: u8) -> Value {
+        if r == 0 {
+            self.b.ins().iconst(types::I64, 0)
+        } else {
+            self.b.ins().load(types::I64, MemFlags::trusted(), self.cpu, gpr_off(r))
+        }
+    }
+
+    fn wr(&mut self, r: u8, v: Value) {
+        if r != 0 {
+            self.b.ins().store(MemFlags::trusted(), v, self.cpu, gpr_off(r));
+        }
+    }
+
+    fn rd_field(&mut self, off: usize) -> Value {
+        self.b.ins().load(types::I64, MemFlags::trusted(), self.cpu, off as i32)
+    }
+
+    fn wr_field(&mut self, off: usize, v: Value) {
+        self.b.ins().store(MemFlags::trusted(), v, self.cpu, off as i32);
+    }
+
+    fn c64(&mut self, v: u64) -> Value {
+        self.b.ins().iconst(types::I64, v as i64)
+    }
+
+    /// Sign-extends the low 32 bits.
+    fn sext32(&mut self, v32: Value) -> Value {
+        self.b.ins().sextend(types::I64, v32)
+    }
+
+    fn low32(&mut self, v: Value) -> Value {
+        self.b.ins().ireduce(types::I32, v)
+    }
+
+    fn call(&mut self, sig: SigRef, f: usize, args: &[Value]) -> Option<Value> {
+        let fp = self.b.ins().iconst(self.ptr, f as i64);
+        let call = self.b.ins().call_indirect(sig, fp, args);
+        self.b.inst_results(call).first().copied()
+    }
+
+    /// Settles `pending` native instructions and sets the block position.
+    fn sync(&mut self, pending: u32, pos: u32) {
+        let n = self.b.ins().iconst(types::I32, pending as i64);
+        let p = self.b.ins().iconst(types::I64, pos as i64);
+        let ctx = self.ctxv;
+        self.call(self.three, helpers::helper_sync as usize, &[ctx, n, p]);
+    }
+
+    /// Ends the block at `pc` after settling `pending`.
+    fn finish(&mut self, pending: u32, pc: Value) {
+        let n = self.b.ins().iconst(types::I32, pending as i64);
+        let ctx = self.ctxv;
+        self.call(self.three, helpers::helper_finish as usize, &[ctx, n, pc]);
+        self.b.ins().jump(self.exit, &[]);
+    }
+
+    /// One instruction through the interpreter; leaves the block unless the
+    /// result is `NEXT` (or `BRANCH`, when `want_branch`).
+    fn helper(&mut self, insn: Insn, in_delay: bool) -> Value {
+        let pcv = self.c64(insn.pc);
+        let wv = self.b.ins().iconst(types::I32, insn.word as i32 as i64);
+        let dv = self.b.ins().iconst(types::I32, in_delay as i64);
+        let ctx = self.ctxv;
+        self.call(self.exec, helpers::helper_exec as usize, &[ctx, pcv, wv, dv]).expect("helper_exec returns")
+    }
+
+    /// A non-branch instruction; returns the updated pending count.
+    fn plain(&mut self, insn: Insn, pos: u32, pending: u32, in_delay: bool) -> u32 {
+        let op = decode(insn.word);
+        if is_native_alu(&op) {
+            self.alu(op);
+            return pending + 1;
+        }
+        self.sync(pending, pos);
+        let r = self.helper(insn, in_delay);
+        let next = self.b.create_block();
+        if in_delay {
+            let left = self.b.ins().icmp_imm(IntCC::Equal, r, helpers::LEAVE as i64);
+            self.b.ins().brif(left, self.exit, &[], next, &[]);
+        } else {
+            self.b.ins().brif(r, self.exit, &[], next, &[]);
+        }
+        self.b.switch_to_block(next);
+        0
+    }
+
+    fn alu(&mut self, op: Op) {
+        use Op::*;
+        match op {
+            Sll { rt, rd, sa } | Srl { rt, rd, sa } => {
+                let v = self.rd(rt);
+                let v = self.low32(v);
+                let s = if matches!(op, Sll { .. }) { self.b.ins().ishl_imm(v, sa as i64) } else { self.b.ins().ushr_imm(v, sa as i64) };
+                let s = self.sext32(s);
+                self.wr(rd, s);
+            }
+            Sra { rt, rd, sa } => {
+                let v = self.rd(rt);
+                let s = self.b.ins().sshr_imm(v, sa as i64);
+                let s = self.low32(s);
+                let s = self.sext32(s);
+                self.wr(rd, s);
+            }
+            Sllv { rs, rt, rd } | Srlv { rs, rt, rd } => {
+                let v = self.rd(rt);
+                let v = self.low32(v);
+                let a = self.rd(rs);
+                let a = self.low32(a);
+                let a = self.b.ins().band_imm(a, 31);
+                let s = if matches!(op, Sllv { .. }) { self.b.ins().ishl(v, a) } else { self.b.ins().ushr(v, a) };
+                let s = self.sext32(s);
+                self.wr(rd, s);
+            }
+            Srav { rs, rt, rd } => {
+                let v = self.rd(rt);
+                let a = self.rd(rs);
+                let a = self.b.ins().band_imm(a, 31);
+                let s = self.b.ins().sshr(v, a);
+                let s = self.low32(s);
+                let s = self.sext32(s);
+                self.wr(rd, s);
+            }
+            Dsllv { rs, rt, rd } | Dsrlv { rs, rt, rd } | Dsrav { rs, rt, rd } => {
+                let v = self.rd(rt);
+                let a = self.rd(rs);
+                let a = self.b.ins().band_imm(a, 63);
+                let s = match op {
+                    Dsllv { .. } => self.b.ins().ishl(v, a),
+                    Dsrlv { .. } => self.b.ins().ushr(v, a),
+                    _ => self.b.ins().sshr(v, a),
+                };
+                self.wr(rd, s);
+            }
+            Mfhi { rd } => {
+                let v = self.rd_field(offset_of!(Cpu, hi));
+                self.wr(rd, v);
+            }
+            Mflo { rd } => {
+                let v = self.rd_field(offset_of!(Cpu, lo));
+                self.wr(rd, v);
+            }
+            Mthi { rs } => {
+                let v = self.rd(rs);
+                self.wr_field(offset_of!(Cpu, hi), v);
+            }
+            Mtlo { rs } => {
+                let v = self.rd(rs);
+                self.wr_field(offset_of!(Cpu, lo), v);
+            }
+            Addu { rs, rt, rd } | Subu { rs, rt, rd } => {
+                let a = self.rd(rs);
+                let a = self.low32(a);
+                let c = self.rd(rt);
+                let c = self.low32(c);
+                let s = if matches!(op, Addu { .. }) { self.b.ins().iadd(a, c) } else { self.b.ins().isub(a, c) };
+                let s = self.sext32(s);
+                self.wr(rd, s);
+            }
+            And { rs, rt, rd } | Or { rs, rt, rd } | Xor { rs, rt, rd } | Nor { rs, rt, rd } | Daddu { rs, rt, rd } | Dsubu { rs, rt, rd } => {
+                let a = self.rd(rs);
+                let c = self.rd(rt);
+                let s = match op {
+                    And { .. } => self.b.ins().band(a, c),
+                    Or { .. } => self.b.ins().bor(a, c),
+                    Xor { .. } => self.b.ins().bxor(a, c),
+                    Nor { .. } => {
+                        let o = self.b.ins().bor(a, c);
+                        self.b.ins().bnot(o)
+                    }
+                    Daddu { .. } => self.b.ins().iadd(a, c),
+                    _ => self.b.ins().isub(a, c),
+                };
+                self.wr(rd, s);
+            }
+            Slt { rs, rt, rd } | Sltu { rs, rt, rd } => {
+                let a = self.rd(rs);
+                let c = self.rd(rt);
+                let cc = if matches!(op, Slt { .. }) { IntCC::SignedLessThan } else { IntCC::UnsignedLessThan };
+                let f = self.b.ins().icmp(cc, a, c);
+                let f = self.b.ins().uextend(types::I64, f);
+                self.wr(rd, f);
+            }
+            Dsll { rt, rd, sa } | Dsrl { rt, rd, sa } | Dsra { rt, rd, sa } | Dsll32 { rt, rd, sa } | Dsrl32 { rt, rd, sa }
+            | Dsra32 { rt, rd, sa } => {
+                let v = self.rd(rt);
+                let sa = match op {
+                    Dsll32 { .. } | Dsrl32 { .. } | Dsra32 { .. } => sa as i64 + 32,
+                    _ => sa as i64,
+                };
+                let s = match op {
+                    Dsll { .. } | Dsll32 { .. } => self.b.ins().ishl_imm(v, sa),
+                    Dsrl { .. } | Dsrl32 { .. } => self.b.ins().ushr_imm(v, sa),
+                    _ => self.b.ins().sshr_imm(v, sa),
+                };
+                self.wr(rd, s);
+            }
+            Addiu { rs, rt, imm } => {
+                let a = self.rd(rs);
+                let a = self.low32(a);
+                let s = self.b.ins().iadd_imm(a, imm as i64);
+                let s = self.sext32(s);
+                self.wr(rt, s);
+            }
+            Daddiu { rs, rt, imm } => {
+                let a = self.rd(rs);
+                let s = self.b.ins().iadd_imm(a, imm as i64);
+                self.wr(rt, s);
+            }
+            Slti { rs, rt, imm } | Sltiu { rs, rt, imm } => {
+                let a = self.rd(rs);
+                let cc = if matches!(op, Slti { .. }) { IntCC::SignedLessThan } else { IntCC::UnsignedLessThan };
+                let f = self.b.ins().icmp_imm(cc, a, imm as i64);
+                let f = self.b.ins().uextend(types::I64, f);
+                self.wr(rt, f);
+            }
+            Andi { rs, rt, imm } | Ori { rs, rt, imm } | Xori { rs, rt, imm } => {
+                let a = self.rd(rs);
+                let k = imm as u16 as i64;
+                let s = match op {
+                    Andi { .. } => self.b.ins().band_imm(a, k),
+                    Ori { .. } => self.b.ins().bor_imm(a, k),
+                    _ => self.b.ins().bxor_imm(a, k),
+                };
+                self.wr(rt, s);
+            }
+            Lui { rt, imm } => {
+                let v = self.c64(((imm as u16 as u32) << 16) as i32 as i64 as u64);
+                self.wr(rt, v);
+            }
+            _ => unreachable!("not a native ALU op: {op:?}"),
+        }
+    }
+
+    /// A native branch: (condition or None for always, target, likely, link
+    /// register). Reads its operands before the link write and the slot.
+    fn branch(&mut self, op: Op, pc: u64) -> (Option<Value>, Value, bool, Option<u8>) {
+        use Op::*;
+        let rel = |imm: i16| pc.wrapping_add(4).wrapping_add(((imm as i64) << 2) as u64);
+        let region = pc.wrapping_add(4) & !0x0FFF_FFFF;
+        let zero_cmp = |e: &mut Self, rs: u8, cc: IntCC| {
+            let v = e.rd(rs);
+            e.b.ins().icmp_imm(cc, v, 0)
+        };
+        match op {
+            Beq { rs, rt, imm } | Bne { rs, rt, imm } | Beql { rs, rt, imm } | Bnel { rs, rt, imm } => {
+                let a = self.rd(rs);
+                let c = self.rd(rt);
+                let cc = if matches!(op, Beq { .. } | Beql { .. }) { IntCC::Equal } else { IntCC::NotEqual };
+                let f = self.b.ins().icmp(cc, a, c);
+                let t = self.c64(rel(imm));
+                (Some(f), t, matches!(op, Beql { .. } | Bnel { .. }), None)
+            }
+            Blez { rs, imm } | Blezl { rs, imm } => {
+                let f = zero_cmp(self, rs, IntCC::SignedLessThanOrEqual);
+                let t = self.c64(rel(imm));
+                (Some(f), t, matches!(op, Blezl { .. }), None)
+            }
+            Bgtz { rs, imm } | Bgtzl { rs, imm } => {
+                let f = zero_cmp(self, rs, IntCC::SignedGreaterThan);
+                let t = self.c64(rel(imm));
+                (Some(f), t, matches!(op, Bgtzl { .. }), None)
+            }
+            Bltz { rs, imm } | Bltzl { rs, imm } | Bltzal { rs, imm } | Bltzall { rs, imm } => {
+                let f = zero_cmp(self, rs, IntCC::SignedLessThan);
+                let t = self.c64(rel(imm));
+                let link = matches!(op, Bltzal { .. } | Bltzall { .. }).then_some(31);
+                (Some(f), t, matches!(op, Bltzl { .. } | Bltzall { .. }), link)
+            }
+            Bgez { rs, imm } | Bgezl { rs, imm } | Bgezal { rs, imm } | Bgezall { rs, imm } => {
+                let f = zero_cmp(self, rs, IntCC::SignedGreaterThanOrEqual);
+                let t = self.c64(rel(imm));
+                let link = matches!(op, Bgezal { .. } | Bgezall { .. }).then_some(31);
+                (Some(f), t, matches!(op, Bgezl { .. } | Bgezall { .. }), link)
+            }
+            J { target } => {
+                let t = self.c64(region | target as u64);
+                (None, t, false, None)
+            }
+            Jal { target } => {
+                let t = self.c64(region | target as u64);
+                (None, t, false, Some(31))
+            }
+            Jr { rs } => {
+                let t = self.rd(rs);
+                (None, t, false, None)
+            }
+            Jalr { rs, rd } => {
+                let t = self.rd(rs);
+                (None, t, false, Some(rd))
+            }
+            _ => unreachable!("not a native branch: {op:?}"),
+        }
     }
 }
 
@@ -72,7 +423,7 @@ impl Compiler {
             .expect("a valid ISA");
         let module = JITModule::new(JITBuilder::with_isa(isa, cranelift_module::default_libcall_names()));
         let ctx = module.make_context();
-        Compiler { module, ctx, fctx: FunctionBuilderContext::new(), count: 0 }
+        Compiler { module, ctx, fctx: FunctionBuilderContext::new(), count: 0, native_insns: 0, helper_insns: 0 }
     }
 
     /// Blocks compiled so far.
@@ -81,70 +432,105 @@ impl Compiler {
     }
 
     pub fn compile(&mut self, insns: &[Insn]) -> BlockFn {
+        for i in insns {
+            if emits_natively(i.word) {
+                self.native_insns += 1;
+            } else {
+                self.helper_insns += 1;
+            }
+        }
         let ptr = self.module.target_config().pointer_type();
+        let cc = self.module.isa().default_call_conv();
         let mut sig = self.module.make_signature();
         sig.params.push(AbiParam::new(ptr));
         self.ctx.func.signature = sig.clone();
 
-        let mut exec_sig = Signature::new(self.module.isa().default_call_conv());
+        let mut exec_sig = Signature::new(cc);
         exec_sig.params.extend([AbiParam::new(ptr), AbiParam::new(types::I64), AbiParam::new(types::I32), AbiParam::new(types::I32)]);
         exec_sig.returns.push(AbiParam::new(types::I32));
-        let mut end_sig = Signature::new(self.module.isa().default_call_conv());
-        end_sig.params.push(AbiParam::new(ptr));
+        let mut two_sig = Signature::new(cc);
+        two_sig.params.extend([AbiParam::new(ptr), AbiParam::new(types::I32)]);
+        // (ctx, u32, u32) and (ctx, u32, u64) share a register layout on
+        // x86-64; give each its exact signature anyway.
+        let mut three_sig = Signature::new(cc);
+        three_sig.params.extend([AbiParam::new(ptr), AbiParam::new(types::I32), AbiParam::new(types::I64)]);
 
         let mut b = FunctionBuilder::new(&mut self.ctx.func, &mut self.fctx);
-        let exec_ref = b.import_signature(exec_sig);
-        let end_ref = b.import_signature(end_sig);
+        let exec = b.import_signature(exec_sig);
+        let two = b.import_signature(two_sig);
+        let three = b.import_signature(three_sig);
         let entry = b.create_block();
         let exit = b.create_block();
         b.append_block_params_for_function_params(entry);
         b.switch_to_block(entry);
         let ctxv = b.block_params(entry)[0];
+        let cpu = b.ins().load(ptr, MemFlags::trusted(), ctxv, offset_of!(JitCtx, cpu) as i32);
+        let mut e = Emit { b, ptr, ctxv, cpu, exec, two, three, exit };
 
-        let mut i = 0;
+        let mut pending = 0u32;
         let mut ended = false;
+        let mut i = 0;
         while i < insns.len() {
             let insn = insns[i];
-            let is_branch = decode(insn.word).is_branch();
-            let f = b.ins().iconst(ptr, helpers::helper_exec as usize as i64);
-            let pcv = b.ins().iconst(types::I64, insn.pc as i64);
-            let wv = b.ins().iconst(types::I32, insn.word as i32 as i64);
-            let dv = b.ins().iconst(types::I32, 0);
-            let call = b.ins().call_indirect(exec_ref, f, &[ctxv, pcv, wv, dv]);
-            let r = b.inst_results(call)[0];
-            if is_branch && i + 1 < insns.len() {
-                // BRANCH: run the slot, then go to the target; otherwise leave.
-                let slot_blk = b.create_block();
-                let is_branch_v = b.ins().icmp_imm(IntCC::Equal, r, helpers::BRANCH as i64);
-                b.ins().brif(is_branch_v, slot_blk, &[], exit, &[]);
-                b.switch_to_block(slot_blk);
+            let op = decode(insn.word);
+            if op.is_branch() && i + 1 < insns.len() {
                 let slot = insns[i + 1];
-                let f = b.ins().iconst(ptr, helpers::helper_exec as usize as i64);
-                let pcv = b.ins().iconst(types::I64, slot.pc as i64);
-                let wv = b.ins().iconst(types::I32, slot.word as i32 as i64);
-                let dv = b.ins().iconst(types::I32, 1);
-                let call = b.ins().call_indirect(exec_ref, f, &[ctxv, pcv, wv, dv]);
-                let r2 = b.inst_results(call)[0];
-                let to_target = b.create_block();
-                let left = b.ins().icmp_imm(IntCC::Equal, r2, helpers::LEAVE as i64);
-                b.ins().brif(left, exit, &[], to_target, &[]);
-                b.switch_to_block(to_target);
-                let f = b.ins().iconst(ptr, helpers::helper_end_branch as usize as i64);
-                b.ins().call_indirect(end_ref, f, &[ctxv]);
-                b.ins().jump(exit, &[]);
+                let fall = insn.pc.wrapping_add(8);
+                if is_native_branch(&op) {
+                    let (cond, target, likely, link) = e.branch(op, insn.pc);
+                    if let Some(l) = link {
+                        let ra = e.c64(fall);
+                        e.wr(l, ra);
+                    }
+                    pending += 1;
+                    if likely {
+                        let cond = cond.expect("likely branches are conditional");
+                        let slot_blk = e.b.create_block();
+                        let skip_blk = e.b.create_block();
+                        e.b.ins().brif(cond, slot_blk, &[], skip_blk, &[]);
+                        e.b.switch_to_block(skip_blk);
+                        let f = e.c64(fall);
+                        e.finish(pending, f);
+                        e.b.switch_to_block(slot_blk);
+                        let p = e.plain(slot, i as u32 + 1, pending, true);
+                        e.finish(p, target);
+                    } else {
+                        let dest = match cond {
+                            Some(c) => {
+                                let f = e.c64(fall);
+                                e.b.ins().select(c, target, f)
+                            }
+                            None => target,
+                        };
+                        let p = e.plain(slot, i as u32 + 1, pending, true);
+                        e.finish(p, dest);
+                    }
+                } else {
+                    // A branch the interpreter decides (BC1T and the like).
+                    e.sync(pending, i as u32);
+                    let r = e.helper(insn, false);
+                    let slot_blk = e.b.create_block();
+                    let is_branch = e.b.ins().icmp_imm(IntCC::Equal, r, helpers::BRANCH as i64);
+                    e.b.ins().brif(is_branch, slot_blk, &[], exit, &[]);
+                    e.b.switch_to_block(slot_blk);
+                    let p = e.plain(slot, i as u32 + 1, 0, true);
+                    let n = e.b.ins().iconst(types::I32, p as i64);
+                    let ctx = e.ctxv;
+                    e.call(e.two, helpers::helper_finish_branch as usize, &[ctx, n]);
+                    e.b.ins().jump(exit, &[]);
+                }
                 ended = true;
                 break;
             }
-            // Anything but NEXT leaves the block.
-            let next = b.create_block();
-            b.ins().brif(r, exit, &[], next, &[]);
-            b.switch_to_block(next);
+            pending = e.plain(insn, i as u32, pending, false);
             i += 1;
         }
-        // Fell off the end (BLOCK_MAX): `pc` is already past the last one.
         if !ended {
-            b.ins().jump(exit, &[]);
+            let last = insns.last().map_or(0, |l| l.pc.wrapping_add(4));
+            let pcv = e.c64(last);
+            e.finish(pending, pcv);
         }
+        let mut b = e.b;
         b.switch_to_block(exit);
         b.ins().return_(&[]);
         b.seal_all_blocks();

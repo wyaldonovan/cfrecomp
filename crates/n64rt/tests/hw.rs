@@ -261,3 +261,22 @@ fn vi_interrupt_is_an_event() {
     b.run_events();
     assert_ne!(b.mi.intr & MI_INTR_VI, 0);
 }
+
+#[test]
+fn a_late_handled_event_schedules_its_successor_from_its_due_time() {
+    // Two queued audio buffers: when the first ends, the second's end is due
+    // one duration later, however late the first end is processed.
+    let mut b = bus();
+    b.write32(AI_DACRATE, 48_681_812 / 32_000 - 1);
+    b.now = 0;
+    b.write32(AI_DRAM_ADDR, 0x5000);
+    b.write32(AI_LEN, 64);
+    b.write32(AI_DRAM_ADDR, 0x6000);
+    b.write32(AI_LEN, 64);
+    let first = b.next_event().unwrap();
+    let d = b.ai.duration(64);
+    assert_eq!(first, d);
+    b.now = first + 50; // processed late, as recompiled code may
+    b.run_events();
+    assert_eq!(b.next_event(), Some(first + d));
+}

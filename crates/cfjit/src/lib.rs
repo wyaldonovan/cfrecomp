@@ -10,7 +10,7 @@ mod emit;
 mod helpers;
 
 pub use ctx::JitCtx;
-pub use emit::{block_shape, BlockFn, Compiler, Insn};
+pub use emit::{block_shape, emits_natively, BlockFn, Compiler, Insn};
 
 use cfinterp::Cpu;
 use n64rt::bus::RDRAM_SIZE;
@@ -54,6 +54,16 @@ impl Jit {
     /// Blocks compiled so far.
     pub fn compiled_blocks(&self) -> u64 {
         self.compiler.compiled()
+    }
+
+    /// Instructions emitted natively / as helper calls, over all blocks.
+    pub fn insn_counts(&self) -> (u64, u64) {
+        (self.compiler.native_insns, self.compiler.helper_insns)
+    }
+
+    /// Forgets every compiled block (the code at those addresses changed).
+    pub fn forget_blocks(&mut self) {
+        self.blocks.clear();
     }
 
     fn block(&mut self, pc: u64, rdram: &[u8]) -> BlockFn {

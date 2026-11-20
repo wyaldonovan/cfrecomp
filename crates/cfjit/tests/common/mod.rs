@@ -32,9 +32,15 @@ pub fn machine(words: &[u32], regs: &[u64; 32]) -> (Cpu, N64Bus) {
 /// Runs `blocks` blocks with each engine from identical machines and
 /// asserts identical CPU state, device state and RAM after every block.
 pub fn same_in_both(words: &[u32], regs: &[u64; 32], blocks: usize, what: &str) {
+    same_in_both_with(&mut cfjit::Jit::new(), words, regs, blocks, what);
+}
+
+/// As `same_in_both`, reusing `jit` (its blocks are forgotten first: the
+/// program at `PROG` is new).
+pub fn same_in_both_with(jit: &mut cfjit::Jit, words: &[u32], regs: &[u64; 32], blocks: usize, what: &str) {
+    jit.forget_blocks();
     let (mut ci, mut bi) = machine(words, regs);
     let (mut cj, mut bj) = machine(words, regs);
-    let mut jit = cfjit::Jit::new();
     for k in 0..blocks {
         let ni = Interp.run_block(&mut ci, &mut bi);
         let nj = jit.run_block(&mut cj, &mut bj);

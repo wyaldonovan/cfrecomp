@@ -161,6 +161,15 @@ impl Cpu {
         }
     }
 
+    /// A block of recompiled code ended: continue at `pc`, at a block
+    /// boundary (what the interpreter's state is after a block's last
+    /// instruction).
+    pub fn end_block(&mut self, pc: u64) {
+        self.set_pc(pc);
+        self.block_pos = 0;
+        self.slot_pending = false;
+    }
+
     /// An enabled interrupt is pending (Cause.IP2 must already be current).
     pub fn interrupt_due(&self) -> bool {
         let st = self.cop0.status;

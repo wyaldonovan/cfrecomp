@@ -146,8 +146,12 @@ impl N64Bus {
     }
 
     pub fn schedule(&mut self, after: u64, e: Event) {
+        self.schedule_at(self.now + after, e);
+    }
+
+    /// Schedules `e` at an absolute time.
+    pub fn schedule_at(&mut self, at: u64, e: Event) {
         self.seq += 1;
-        let at = self.now + after;
         self.events.push((at, self.seq, e));
         self.next_due = Some(self.next_due.map_or(at, |d| d.min(at)));
     }
@@ -165,8 +169,8 @@ impl N64Bus {
                 self.next_due = self.events.iter().map(|(t, _, _)| *t).min();
                 return;
             };
-            let (_, _, e) = self.events.swap_remove(i);
-            self.handle(e);
+            let (due, _, e) = self.events.swap_remove(i);
+            self.handle(e, due);
         }
     }
 
@@ -184,7 +188,10 @@ impl N64Bus {
         self.next_due
     }
 
-    fn handle(&mut self, e: Event) {
+    /// Handles `e`, due at `due`. Follow-up events are timed from `due`, not
+    /// from `now`: recompiled code may process an event a few cycles late,
+    /// and that must not move anything the game can see.
+    fn handle(&mut self, e: Event, due: u64) {
         match e {
             Event::PiDone => {
                 self.pi.busy = false;
@@ -198,7 +205,7 @@ impl N64Bus {
                 self.ai.queue.pop_front();
                 if let Some(&(_, len)) = self.ai.queue.front() {
                     let d = self.ai.duration(len);
-                    self.schedule(d, Event::AiDone);
+                    self.schedule_at(due + d, Event::AiDone);
                     self.raise(MI_INTR_AI);
                 }
             }

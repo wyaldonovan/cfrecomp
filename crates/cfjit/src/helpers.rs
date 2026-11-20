@@ -14,6 +14,7 @@ pub const LEAVE: u32 = 2;
 
 /// Runs one instruction through the interpreter, after bringing the devices
 /// up to the current time (as the interpreter does after every instruction).
+/// The caller has settled time with `helper_sync` first.
 ///
 /// # Safety
 /// `ctx` is the live context of the running block.
@@ -32,13 +33,38 @@ pub unsafe extern "C" fn helper_exec(ctx: *mut JitCtx, pc: u64, word: u32, in_de
     }
 }
 
-/// After a delay slot: continue at the branch target.
+/// Settles `n` natively run instructions' time and records the position in
+/// the block of the instruction about to run through a helper.
 ///
 /// # Safety
 /// `ctx` is the live context of the running block.
-pub unsafe extern "C" fn helper_end_branch(ctx: *mut JitCtx) {
+pub unsafe extern "C" fn helper_sync(ctx: *mut JitCtx, n: u32, pos: u64) {
+    let ctx = unsafe { &mut *ctx };
+    let (cpu, _) = unsafe { ctx.parts() };
+    cpu.advance(n as u64);
+    cpu.block_pos = pos as u32;
+}
+
+/// Ends the block at `pc` after settling `n` instructions' time.
+///
+/// # Safety
+/// `ctx` is the live context of the running block.
+pub unsafe extern "C" fn helper_finish(ctx: *mut JitCtx, n: u32, pc: u64) {
+    let ctx = unsafe { &mut *ctx };
+    let (cpu, _) = unsafe { ctx.parts() };
+    cpu.advance(n as u64);
+    cpu.end_block(pc);
+}
+
+/// After the delay slot of a branch the interpreter decided: settle time and
+/// continue at its target.
+///
+/// # Safety
+/// `ctx` is the live context of the running block.
+pub unsafe extern "C" fn helper_finish_branch(ctx: *mut JitCtx, n: u32) {
     let ctx = unsafe { &mut *ctx };
     let target = ctx.branch_target;
     let (cpu, _) = unsafe { ctx.parts() };
-    cpu.set_pc(target);
+    cpu.advance(n as u64);
+    cpu.end_block(target);
 }

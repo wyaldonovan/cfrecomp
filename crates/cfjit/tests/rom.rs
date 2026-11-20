@@ -21,6 +21,45 @@ pub fn script(f: u64) -> [PadState; 4] {
     p
 }
 
+/// Where two machines differ: CPU registers, device state, RAM.
+fn report(a: &Machine, b: &Machine) {
+    for r in 0..32 {
+        if a.cpu.gpr[r] != b.cpu.gpr[r] {
+            println!("gpr {r}: {:016X} vs {:016X}", a.cpu.gpr[r], b.cpu.gpr[r]);
+        }
+    }
+    let (ca, cb) = (a.cpu.state_bytes(), b.cpu.state_bytes());
+    for (i, (x, y)) in ca.chunks(8).zip(cb.chunks(8)).enumerate() {
+        if x != y {
+            println!("cpu state word {i}: {:016X} vs {:016X}", u64::from_le_bytes(x.try_into().unwrap()), u64::from_le_bytes(y.try_into().unwrap()));
+        }
+    }
+    let (da, db) = (a.bus.state_bytes(), b.bus.state_bytes());
+    let n = da.iter().zip(&db).filter(|(x, y)| x != y).count();
+    println!("device state bytes differing: {n} (lengths {} {})", da.len(), db.len());
+    let fa: Vec<u64> = da[8256..].chunks(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect();
+    let fb: Vec<u64> = db[8256..].chunks(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect();
+    println!("device tail a: {:?}", &fa[55..]);
+    println!("device tail b: {:?}", &fb[55..]);
+    println!("ai queue a {:?} b {:?}", a.bus.ai.queue, b.bus.ai.queue);
+    for (i, (x, y)) in da.iter().zip(&db).enumerate() {
+        if x != y {
+            let region = if i < 4096 { format!("dmem {i:03X}") } else if i < 8192 { format!("imem {:03X}", i - 4096) } else if i < 8256 { format!("pif {}", i - 8192) } else { format!("field {} byte {}", (i - 8256) / 8, (i - 8256) % 8) };
+            println!("device byte {i} ({region}): {x:02X} vs {y:02X}");
+        }
+    }
+    let mut shown = 0;
+    for i in (0..0x40_0000).step_by(4) {
+        if a.bus.rdram[i..i + 4] != b.bus.rdram[i..i + 4] {
+            if shown < 12 {
+                println!("ram {:08X}: {:02X?} vs {:02X?}", 0x8000_0000u32 + i as u32, &a.bus.rdram[i..i + 4], &b.bus.rdram[i..i + 4]);
+            }
+            shown += 1;
+        }
+    }
+    println!("ram words differing: {shown}");
+}
+
 fn agree(frames: u64, pads: fn(u64) -> [PadState; 4]) {
     let mut a = machine();
     let mut b = machine();
@@ -28,6 +67,9 @@ fn agree(frames: u64, pads: fn(u64) -> [PadState; 4]) {
     for f in 0..frames {
         a.run_frame(pads(f));
         b.run_frame_with(pads(f), &mut jit);
+        if a.state_hash() != b.state_hash() {
+            report(&a, &b);
+        }
         assert!(
             a.state_hash() == b.state_hash(),
             "engines differ after frame {f}: pc {:08X} vs {:08X}, cycles {} vs {}",
@@ -44,4 +86,31 @@ fn agree(frames: u64, pads: fn(u64) -> [PadState; 4]) {
 #[ignore]
 fn engines_agree_frame_by_frame() {
     agree(300, |_| NO_PADS);
+}
+
+#[test]
+#[ignore]
+fn engines_agree_through_the_menus() {
+    agree(2000, script);
+}
+
+#[test]
+#[ignore]
+fn jit_speed_report() {
+    let mut m = machine();
+    let mut jit = cfjit::Jit::new();
+    let t = std::time::Instant::now();
+    for f in 0..1000 {
+        m.run_frame_with(script(f), &mut jit);
+    }
+    let s = t.elapsed().as_secs_f64();
+    let (native, helper) = jit.insn_counts();
+    println!(
+        "jit: {:.1} frames/s, {} blocks, {} native / {} helper instructions compiled, {} skipped idle",
+        1000.0 / s,
+        jit.compiled_blocks(),
+        native,
+        helper,
+        m.idle_skipped
+    );
 }
