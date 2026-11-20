@@ -48,6 +48,7 @@ pub struct Cpu {
     /// Instructions we do not implement, executed so far.
     pub unimplemented: u32,
     logged: HashSet<u64>,
+    logged_fpu: HashSet<u64>,
 }
 
 impl Default for Cpu {
@@ -78,6 +79,7 @@ impl Cpu {
             llbit: false,
             unimplemented: 0,
             logged: HashSet::new(),
+            logged_fpu: HashSet::new(),
         }
     }
 
