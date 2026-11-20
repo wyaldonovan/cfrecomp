@@ -187,9 +187,9 @@ fn main() -> ExitCode {
     println!("unmapped       {}", m.bus.unmapped);
     println!("vi acks        {}", m.bus.vi_acks);
     println!("vi origins     {} distinct, {} changes", origins.len(), origin_changes);
-    println!("rsp tasks      gfx {} audio {} other {}", m.gfx_tasks, m.audio_tasks, m.other_tasks);
+    println!("rsp tasks      gfx {} audio {} other {}", m.bus.rsp.gfx_tasks, m.bus.rsp.audio_tasks, m.bus.rsp.other_tasks);
     println!("draws          {tris} triangles, {texrects} texrects, {fills} fills, {cimgs} color images; {synced} lists full-synced");
-    for (u, f) in &m.ucodes_seen {
+    for (u, f) in &m.bus.rsp.ucodes_seen {
         println!("ucode          {u:?} from frame {f}");
     }
     println!("audio samples  {samples} at {audio_rate} Hz");

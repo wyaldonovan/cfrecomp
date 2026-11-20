@@ -143,8 +143,9 @@ fn sp_status_set_clear_bits() {
 fn sp_starts_halted_and_clearing_halt_requests_a_task() {
     let mut b = bus();
     assert_ne!(b.read32(SP_STATUS) & 1, 0, "halted at power-on");
-    b.write32(SP_STATUS, 1); // clear halt
-    assert!(b.sp.start_requested);
+    b.write32(SP_STATUS, 1); // clear halt: the task runs at once
+    assert_eq!(b.rsp.other_tasks, 1, "an empty task header is an unknown ucode");
+    assert!(!b.sp.start_requested);
 }
 
 #[test]

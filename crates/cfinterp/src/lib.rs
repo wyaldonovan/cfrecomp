@@ -127,10 +127,10 @@ impl Cpu {
     pub fn step(&mut self, bus: &mut impl Bus) {
         self.cur_pc = self.pc;
         self.cur_delay = self.delay;
-        if bus.interrupt_pending() {
-            self.cop0.cause |= CAUSE_IP2;
-        } else {
-            self.cop0.cause &= !CAUSE_IP2;
+        // Cause.IP2 follows the MI line at block boundaries (and whenever an
+        // instruction reads Cause): the points the recompiler shares.
+        if !self.block_irq || self.block_pos == 0 {
+            self.refresh_ip2(bus);
         }
         if (!self.block_irq || self.block_pos == 0) && self.interrupt_due() {
             self.exception(EXC_INT, false);
@@ -153,6 +153,14 @@ impl Cpu {
         self.run(word, bus);
     }
 
+    fn refresh_ip2(&mut self, bus: &impl Bus) {
+        if bus.interrupt_pending() {
+            self.cop0.cause |= CAUSE_IP2;
+        } else {
+            self.cop0.cause &= !CAUSE_IP2;
+        }
+    }
+
     /// An enabled interrupt is pending (Cause.IP2 must already be current).
     pub fn interrupt_due(&self) -> bool {
         let st = self.cop0.status;
@@ -162,11 +170,7 @@ impl Cpu {
     /// At a block boundary: takes a pending enabled interrupt, if any, as
     /// `step` would. Returns whether one was taken.
     pub fn take_interrupt(&mut self, bus: &mut impl Bus) -> bool {
-        if bus.interrupt_pending() {
-            self.cop0.cause |= CAUSE_IP2;
-        } else {
-            self.cop0.cause &= !CAUSE_IP2;
-        }
+        self.refresh_ip2(bus);
         if !self.interrupt_due() {
             return false;
         }
@@ -185,7 +189,11 @@ impl Cpu {
         let was_slot = std::mem::replace(&mut self.slot_pending, false);
         self.exc_taken = false;
         self.likely_skip = false;
-        self.exec(decode(word), word, bus);
+        let op = decode(word);
+        if matches!(op, Op::Mfc0 { rd: 13, .. } | Op::Dmfc0 { rd: 13, .. }) {
+            self.refresh_ip2(bus);
+        }
+        self.exec(op, word, bus);
         self.gpr[0] = 0;
         self.tick();
         let ends = self.exc_taken || was_slot || self.likely_skip || (pos + 1 >= BLOCK_MAX && !self.slot_pending);

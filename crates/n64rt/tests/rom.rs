@@ -58,8 +58,9 @@ fn rom_submits_gfx_and_audio_tasks_with_known_ucode() {
     for _ in 0..300 {
         m.run_frame(NO_PADS);
     }
-    assert!(m.gfx_tasks > 0 && m.audio_tasks > 0, "gfx {} audio {}", m.gfx_tasks, m.audio_tasks);
-    for (u, _) in &m.ucodes_seen {
+    let r = &m.bus.rsp;
+    assert!(r.gfx_tasks > 0 && r.audio_tasks > 0, "gfx {} audio {}", r.gfx_tasks, r.audio_tasks);
+    for (u, _) in &r.ucodes_seen {
         assert!(
             matches!(u, Ucode::F3dex121 | Ucode::F3dlx121Non | Ucode::F3dlx121Rej | Ucode::F3dlp121Rej | Ucode::Audio),
             "unexpected ucode {u:?}"

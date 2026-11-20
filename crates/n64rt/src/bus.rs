@@ -40,6 +40,7 @@ pub struct N64Bus {
     pub sp: Sp,
     pub dp: Dp,
     pub pif: Pif,
+    pub rsp: crate::rsp::RspUnit,
     pub rom: std::sync::Arc<Vec<u8>>,
     /// Emulated time: the CPU's cycle count, set by the machine each step.
     pub now: u64,
@@ -67,6 +68,7 @@ impl N64Bus {
             sp: Sp::default(),
             dp: Dp::default(),
             pif: Pif::default(),
+            rsp: Default::default(),
             rom: std::sync::Arc::new(rom.bytes().to_vec()),
             now: 0,
             events: Vec::new(),
@@ -168,6 +170,15 @@ impl N64Bus {
         }
     }
 
+    /// Brings devices up to time `now` (runs due events) before a device
+    /// access: what the interpreter has done after every instruction.
+    pub fn io_sync(&mut self, now: u64) {
+        self.now = now;
+        if self.next_due.is_some_and(|t| t <= now) {
+            self.run_events();
+        }
+    }
+
     /// When the next event is due, if any.
     pub fn next_event(&self) -> Option<u64> {
         self.next_due
@@ -262,6 +273,10 @@ impl N64Bus {
                 }
                 if bit_clear {
                     self.lower(MI_INTR_SP);
+                }
+                if self.sp.start_requested {
+                    self.sp.start_requested = false;
+                    self.run_rsp_task();
                 }
             }
             0x0408_0000 => self.sp.pc = v & 0xFFC,
