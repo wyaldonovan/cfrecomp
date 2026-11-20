@@ -9,8 +9,15 @@ use n64rt::N64Bus;
 pub struct JitCtx {
     pub cpu: *mut Cpu,
     pub bus: *mut N64Bus,
+    /// The bus's RDRAM bytes (big-endian), for native loads and stores.
+    pub rdram: *mut u8,
+    /// The bus's code-line table: stores into a marked line take the slow path.
+    pub code_lines: *const u8,
     /// Where execution goes after a branch's delay slot.
     pub branch_target: u64,
+    /// Set by a helper when code changed under the running block: the
+    /// interpreter finishes the block (it fetches every instruction afresh).
+    pub interp_rest: u32,
 }
 
 impl JitCtx {

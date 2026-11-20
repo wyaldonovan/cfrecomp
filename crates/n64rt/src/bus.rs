@@ -16,6 +16,9 @@ pub use crate::vi::*;
 /// RDRAM the game sees (no Expansion Pak).
 pub const RDRAM_SIZE: usize = 4 * 1024 * 1024;
 
+/// Recompiled code is tracked in lines of this many bytes (log2).
+pub const CODE_LINE_BITS: u32 = 8;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Event {
     PiDone,
@@ -49,6 +52,12 @@ pub struct N64Bus {
     next_due: Option<u64>,
     seq: u64,
     pub unmapped: u32,
+    /// One byte per 256-byte line of RDRAM: nonzero where recompiled code
+    /// lives (set by the recompiler).
+    pub code_lines: Vec<u8>,
+    /// Code lines written since the recompiler last looked (each line is
+    /// listed once: its mark is cleared until the recompiler re-checks it).
+    pub dirty_lines: Vec<u32>,
     /// Writes to VI_V_CURRENT: VI interrupts the game acknowledged.
     pub vi_acks: u64,
     logged: HashSet<u32>,
@@ -75,6 +84,8 @@ impl N64Bus {
             next_due: None,
             seq: 0,
             unmapped: 0,
+            code_lines: vec![0; (8 << 20) >> CODE_LINE_BITS],
+            dirty_lines: Vec::new(),
             vi_acks: 0,
             logged: HashSet::new(),
         }
@@ -134,6 +145,20 @@ impl N64Bus {
             u(*e as u64);
         }
         b
+    }
+
+    /// Records a write of `len` bytes at RDRAM address `pa`, if it touches
+    /// recompiled code.
+    #[inline]
+    pub fn note_write(&mut self, pa: usize, len: usize) {
+        let first = (pa & 0x7F_FFFF) >> CODE_LINE_BITS;
+        let last = ((pa + len.max(1) - 1) & 0x7F_FFFF) >> CODE_LINE_BITS;
+        for line in first..=last.max(first) {
+            if self.code_lines[line] != 0 {
+                self.code_lines[line] = 0;
+                self.dirty_lines.push(line as u32);
+            }
+        }
     }
 
     /// Raises an MI interrupt source (`MI_INTR_*`).
@@ -271,6 +296,13 @@ impl N64Bus {
             0x0400_0000..=0x0400_0FFF => put32(&mut self.dmem, (pa & 0xFFF) as usize, v),
             0x0400_1000..=0x0400_1FFF => put32(&mut self.imem, (pa & 0xFFF) as usize, v),
             0x0404_0000..=0x0404_001F => {
+                if pa == SP_WR_LEN {
+                    let len = ((v & 0xFFF) | 7) as usize + 1;
+                    let count = ((v >> 12) & 0xFF) as usize + 1;
+                    let skip = ((v >> 20) & 0xFFF) as usize;
+                    let d = self.sp.dram_addr as usize;
+                    self.note_write(d, count * (len + skip));
+                }
                 if pa == SP_STATUS && std::env::var_os("CF_LOG_SP").is_some() {
                     eprintln!("sp: status write {v:08X} at cycle {} (status was {:08X})", self.now, self.sp.status);
                 }
@@ -355,6 +387,7 @@ impl N64Bus {
                         *d = b;
                     }
                 }
+                self.note_write(dram, n);
                 self.pi.dram_addr = self.pi.dram_addr.wrapping_add(n as u32);
                 self.pi.cart_addr = self.pi.cart_addr.wrapping_add(n as u32);
                 self.pi.busy = true;
@@ -378,6 +411,7 @@ impl N64Bus {
             0x04 => {
                 // PIF RAM -> RDRAM
                 let d = self.si.dram_addr as usize;
+                self.note_write(d, 64);
                 for (i, &b) in self.pif.ram.iter().enumerate() {
                     self.rdram[(d + i) & 0x7F_FFFF] = b;
                 }
@@ -441,6 +475,7 @@ impl Bus for N64Bus {
 
     fn write8(&mut self, pa: u32, v: u8) {
         if Self::is_rdram(pa) {
+            self.note_write(pa as usize, 1);
             self.rdram[pa as usize] = v;
             return;
         }
@@ -450,6 +485,7 @@ impl Bus for N64Bus {
 
     fn write16(&mut self, pa: u32, v: u16) {
         if Self::is_rdram(pa) {
+            self.note_write(pa as usize, 2);
             let a = pa as usize;
             self.rdram[a..a + 2].copy_from_slice(&v.to_be_bytes());
             return;
@@ -459,6 +495,7 @@ impl Bus for N64Bus {
 
     fn write32(&mut self, pa: u32, v: u32) {
         if Self::is_rdram(pa) {
+            self.note_write(pa as usize, 4);
             put32(&mut self.rdram, pa as usize, v);
             return;
         }

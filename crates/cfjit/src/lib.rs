@@ -13,16 +13,29 @@ pub use ctx::JitCtx;
 pub use emit::{block_shape, emits_natively, BlockFn, Compiler, Insn};
 
 use cfinterp::Cpu;
-use n64rt::bus::RDRAM_SIZE;
+use n64rt::bus::{CODE_LINE_BITS, RDRAM_SIZE};
 use n64rt::{Executor, Interp, N64Bus};
 use std::collections::HashMap;
+
+struct Compiled {
+    code: BlockFn,
+    /// The words it was compiled from, to tell whether code really changed.
+    words: Vec<u32>,
+    pa: usize,
+}
 
 pub struct Jit {
     compiler: Compiler,
     /// Compiled blocks by guest start address (looked up, never iterated).
-    blocks: HashMap<u32, BlockFn>,
+    blocks: HashMap<u32, Compiled>,
+    /// Block start addresses per code line (looked up, never iterated as a map).
+    lines: HashMap<u32, Vec<u32>>,
     /// Blocks run through the interpreter (code outside RDRAM).
     pub interpreted_blocks: u64,
+    /// Blocks dropped because their code changed.
+    pub invalidated_blocks: u64,
+    /// Blocks the interpreter finished because code changed under them.
+    pub handed_over: u64,
 }
 
 impl Default for Jit {
@@ -48,7 +61,14 @@ fn code_pa(va: u64) -> Option<usize> {
 
 impl Jit {
     pub fn new() -> Jit {
-        Jit { compiler: Compiler::new(), blocks: HashMap::new(), interpreted_blocks: 0 }
+        Jit {
+            compiler: Compiler::new(),
+            blocks: HashMap::new(),
+            lines: HashMap::new(),
+            interpreted_blocks: 0,
+            invalidated_blocks: 0,
+            handed_over: 0,
+        }
     }
 
     /// Blocks compiled so far.
@@ -64,17 +84,55 @@ impl Jit {
     /// Forgets every compiled block (the code at those addresses changed).
     pub fn forget_blocks(&mut self) {
         self.blocks.clear();
+        self.lines.clear();
     }
 
-    fn block(&mut self, pc: u64, rdram: &[u8]) -> BlockFn {
+    fn word(rdram: &[u8], pa: usize) -> u32 {
+        u32::from_be_bytes(rdram[pa..pa + 4].try_into().unwrap())
+    }
+
+    fn block(&mut self, pc: u64, bus: &mut N64Bus) -> BlockFn {
         let key = pc as u32;
-        if let Some(f) = self.blocks.get(&key) {
-            return *f;
+        if let Some(c) = self.blocks.get(&key) {
+            return c.code;
         }
-        let insns = block_shape(pc, |a| code_pa(a).map(|pa| u32::from_be_bytes(rdram[pa..pa + 4].try_into().unwrap())));
-        let f = self.compiler.compile(&insns);
-        self.blocks.insert(key, f);
-        f
+        let rdram = &bus.rdram;
+        let insns = block_shape(pc, |a| code_pa(a).map(|pa| Self::word(rdram, pa)));
+        let code = self.compiler.compile(&insns);
+        let pa = code_pa(pc).expect("checked by the caller");
+        let words: Vec<u32> = insns.iter().map(|i| i.word).collect();
+        let first = pa >> CODE_LINE_BITS;
+        let last = (pa + 4 * words.len().max(1) - 1) >> CODE_LINE_BITS;
+        for line in first..=last {
+            bus.code_lines[line] = 1;
+            self.lines.entry(line as u32).or_default().push(key);
+        }
+        self.blocks.insert(key, Compiled { code, words, pa });
+        code
+    }
+
+    /// Drops the blocks whose code changed in the lines written since the
+    /// last look, and marks the lines of the rest again.
+    fn revalidate(&mut self, bus: &mut N64Bus) {
+        let dirty = std::mem::take(&mut bus.dirty_lines);
+        for line in dirty {
+            let Some(keys) = self.lines.remove(&line) else { continue };
+            let mut keep = Vec::new();
+            for key in keys {
+                let Some(c) = self.blocks.get(&key) else { continue };
+                let same = c.words.iter().enumerate().all(|(i, w)| Self::word(&bus.rdram, c.pa + 4 * i) == *w);
+                if same {
+                    keep.push(key);
+                } else {
+                    self.blocks.remove(&key);
+                    self.invalidated_blocks += 1;
+                }
+            }
+            if !keep.is_empty() {
+                bus.code_lines[line as usize] = 1;
+                self.lines.insert(line, keep);
+            }
+        }
     }
 }
 
@@ -85,11 +143,29 @@ impl Executor for Jit {
             self.interpreted_blocks += 1;
             return Interp.run_block(cpu, bus);
         }
-        let f = self.block(pc, &bus.rdram);
+        if !bus.dirty_lines.is_empty() {
+            self.revalidate(bus);
+        }
+        let f = self.block(pc, bus);
         let start = cpu.cycles;
-        let mut ctx = JitCtx { cpu, bus, branch_target: 0 };
+        let mut ctx = JitCtx {
+            cpu,
+            bus,
+            rdram: bus.rdram.as_mut_ptr(),
+            code_lines: bus.code_lines.as_ptr(),
+            branch_target: 0,
+            interp_rest: 0,
+        };
         // SAFETY: the context points at the live machine for this call only.
         unsafe { f(&mut ctx) };
+        if ctx.interp_rest != 0 {
+            // Code changed under this block: finish it fetching afresh.
+            self.handed_over += 1;
+            while cpu.block_pos != 0 {
+                cpu.step(bus);
+                bus.io_sync(cpu.cycles);
+            }
+        }
         // As the interpreter does after its last instruction.
         bus.io_sync(cpu.cycles);
         cpu.cycles - start

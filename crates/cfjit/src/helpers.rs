@@ -22,7 +22,14 @@ pub unsafe extern "C" fn helper_exec(ctx: *mut JitCtx, pc: u64, word: u32, in_de
     let ctx = unsafe { &mut *ctx };
     let (cpu, bus) = unsafe { ctx.parts() };
     bus.io_sync(cpu.cycles);
-    match cpu.exec_one(bus, pc, word, in_delay != 0) {
+    let out = cpu.exec_one(bus, pc, word, in_delay != 0);
+    // Code changed: the rest of this block may be stale. A delay slot is the
+    // block's last instruction, so only other instructions need the hand-over.
+    if !bus.dirty_lines.is_empty() && in_delay == 0 && out == ExecOutcome::Next {
+        ctx.interp_rest = 1;
+        return LEAVE;
+    }
+    match out {
         ExecOutcome::Next => NEXT,
         ExecOutcome::Branch { likely_skip: true, .. } => LEAVE,
         ExecOutcome::Branch { target, .. } => {
