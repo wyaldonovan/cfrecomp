@@ -112,6 +112,10 @@ pub struct Compiler {
     /// Instructions emitted natively / as helper calls, over all blocks.
     pub native_insns: u64,
     pub helper_insns: u64,
+    /// Verify builds: native stores journal the bytes they overwrite.
+    pub journal: bool,
+    /// Tests only: miscompile ADDU as SUBU, to prove verify mode notices.
+    pub plant_addu_as_subu: bool,
 }
 
 impl Default for Compiler {
@@ -135,6 +139,8 @@ struct Emit<'a> {
     two: SigRef,
     three: SigRef,
     exit: Block,
+    journal: bool,
+    plant: bool,
 }
 
 const fn gpr_off(r: u8) -> i32 {
@@ -181,6 +187,13 @@ impl Emit<'_> {
         let fp = self.b.ins().iconst(self.ptr, f as i64);
         let call = self.b.ins().call_indirect(sig, fp, args);
         self.b.inst_results(call).first().copied()
+    }
+
+    fn journal_sig(&mut self) -> SigRef {
+        let cc = self.b.func.signature.call_conv;
+        let mut s = Signature::new(cc);
+        s.params.extend([AbiParam::new(self.ptr), AbiParam::new(types::I64), AbiParam::new(types::I32)]);
+        self.b.import_signature(s)
     }
 
     /// One more natively run instruction.
@@ -290,6 +303,14 @@ impl Emit<'_> {
         let host = self.b.ins().iadd(self.rdram, pa64);
         let flags = MemFlags::trusted();
         if store {
+            if self.journal {
+                let sz = self.b.ins().iconst(types::I32, size as i64);
+                let ctx = self.ctxv;
+                // (ctx, u64, u32): same register layout as `three` swapped;
+                // use the exact signature.
+                let sig = self.journal_sig();
+                self.call(sig, helpers::helper_journal as usize, &[ctx, pa64, sz]);
+            }
             let val = self.rd(rt);
             match size {
                 1 => {
@@ -417,7 +438,8 @@ impl Emit<'_> {
                 let a = self.low32(a);
                 let c = self.rd(rt);
                 let c = self.low32(c);
-                let s = if matches!(op, Addu { .. }) { self.b.ins().iadd(a, c) } else { self.b.ins().isub(a, c) };
+                let add = matches!(op, Addu { .. }) && !self.plant;
+                let s = if add { self.b.ins().iadd(a, c) } else { self.b.ins().isub(a, c) };
                 let s = self.sext32(s);
                 self.wr(rd, s);
             }
@@ -569,7 +591,16 @@ impl Compiler {
             .expect("a valid ISA");
         let module = JITModule::new(JITBuilder::with_isa(isa, cranelift_module::default_libcall_names()));
         let ctx = module.make_context();
-        Compiler { module, ctx, fctx: FunctionBuilderContext::new(), count: 0, native_insns: 0, helper_insns: 0 }
+        Compiler {
+            module,
+            ctx,
+            fctx: FunctionBuilderContext::new(),
+            count: 0,
+            native_insns: 0,
+            helper_insns: 0,
+            journal: false,
+            plant_addu_as_subu: false,
+        }
     }
 
     /// Blocks compiled so far.
@@ -617,7 +648,8 @@ impl Compiler {
         b.declare_var(pend, types::I32);
         let zero = b.ins().iconst(types::I32, 0);
         b.def_var(pend, zero);
-        let mut e = Emit { b, ptr, ctxv, cpu, rdram, code_lines, pend, exec, two, three, exit };
+        let (journal, plant) = (self.journal, self.plant_addu_as_subu);
+        let mut e = Emit { b, ptr, ctxv, cpu, rdram, code_lines, pend, exec, two, three, exit, journal, plant };
 
         let mut ended = false;
         let mut i = 0;

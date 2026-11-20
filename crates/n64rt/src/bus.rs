@@ -58,6 +58,12 @@ pub struct N64Bus {
     /// Code lines written since the recompiler last looked (each line is
     /// listed once: its mark is cleared until the recompiler re-checks it).
     pub dirty_lines: Vec<u32>,
+    /// When set, every CPU write to RDRAM records (address, old byte) here
+    /// (verify mode undoes writes with it).
+    pub journal: Option<Vec<(u32, u8)>>,
+    /// Set by any access that is not plain RDRAM (verify mode cannot replay
+    /// device side effects).
+    pub io_touched: bool,
     /// Writes to VI_V_CURRENT: VI interrupts the game acknowledged.
     pub vi_acks: u64,
     logged: HashSet<u32>,
@@ -86,6 +92,8 @@ impl N64Bus {
             unmapped: 0,
             code_lines: vec![0; (8 << 20) >> CODE_LINE_BITS],
             dirty_lines: Vec::new(),
+            journal: None,
+            io_touched: false,
             vi_acks: 0,
             logged: HashSet::new(),
         }
@@ -145,6 +153,17 @@ impl N64Bus {
             u(*e as u64);
         }
         b
+    }
+
+    /// Records the old bytes of a write in the journal, when one is kept.
+    #[inline]
+    pub fn journal_write(&mut self, pa: usize, len: usize) {
+        if let Some(j) = self.journal.as_mut() {
+            for i in 0..len {
+                let a = (pa + i) & 0x7F_FFFF;
+                j.push((a as u32, self.rdram[a]));
+            }
+        }
     }
 
     /// Records a write of `len` bytes at RDRAM address `pa`, if it touches
@@ -255,6 +274,7 @@ impl N64Bus {
     }
 
     fn io_read32(&mut self, pa: u32) -> u32 {
+        self.io_touched = true;
         match pa {
             0x03F0_0000..=0x03FF_FFFF => 0, // RDRAM registers
             0x0400_0000..=0x0400_0FFF => be32(&self.dmem, (pa & 0xFFF) as usize),
@@ -291,6 +311,7 @@ impl N64Bus {
     }
 
     fn io_write32(&mut self, pa: u32, v: u32) {
+        self.io_touched = true;
         match pa {
             0x03F0_0000..=0x03FF_FFFF => {}
             0x0400_0000..=0x0400_0FFF => put32(&mut self.dmem, (pa & 0xFFF) as usize, v),
@@ -476,6 +497,7 @@ impl Bus for N64Bus {
     fn write8(&mut self, pa: u32, v: u8) {
         if Self::is_rdram(pa) {
             self.note_write(pa as usize, 1);
+            self.journal_write(pa as usize, 1);
             self.rdram[pa as usize] = v;
             return;
         }
@@ -486,6 +508,7 @@ impl Bus for N64Bus {
     fn write16(&mut self, pa: u32, v: u16) {
         if Self::is_rdram(pa) {
             self.note_write(pa as usize, 2);
+            self.journal_write(pa as usize, 2);
             let a = pa as usize;
             self.rdram[a..a + 2].copy_from_slice(&v.to_be_bytes());
             return;
@@ -496,6 +519,7 @@ impl Bus for N64Bus {
     fn write32(&mut self, pa: u32, v: u32) {
         if Self::is_rdram(pa) {
             self.note_write(pa as usize, 4);
+            self.journal_write(pa as usize, 4);
             put32(&mut self.rdram, pa as usize, v);
             return;
         }

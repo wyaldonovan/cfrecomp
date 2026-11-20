@@ -40,6 +40,17 @@ pub unsafe extern "C" fn helper_exec(ctx: *mut JitCtx, pc: u64, word: u32, in_de
     }
 }
 
+/// Verify builds only: records the old bytes a native store is about to
+/// overwrite.
+///
+/// # Safety
+/// `ctx` is the live context of the running block.
+pub unsafe extern "C" fn helper_journal(ctx: *mut JitCtx, pa: u64, size: u32) {
+    let ctx = unsafe { &mut *ctx };
+    let (_, bus) = unsafe { ctx.parts() };
+    bus.journal_write(pa as usize, size as usize);
+}
+
 /// Settles `n` natively run instructions' time and records the position in
 /// the block of the instruction about to run through a helper.
 ///

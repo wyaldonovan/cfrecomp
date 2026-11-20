@@ -114,3 +114,32 @@ fn jit_speed_report() {
         m.idle_skipped
     );
 }
+
+fn verify_run(frames: u64, plant: bool) -> cfjit::Verify {
+    let mut m = machine();
+    let mut v = cfjit::Verify::new();
+    v.plant_addu_as_subu(plant);
+    for f in 0..frames {
+        m.run_frame_with(script(f), &mut v);
+    }
+    println!(
+        "verify: {} verified, {} unverifiable, {} mismatches",
+        v.verified, v.unverifiable, v.mismatches
+    );
+    v
+}
+
+#[test]
+#[ignore]
+fn verify_mode_finds_no_mismatch() {
+    let v = verify_run(1000, false);
+    assert_eq!(v.mismatches, 0);
+    assert!(v.verified > 100_000, "verified {}", v.verified);
+}
+
+#[test]
+#[ignore]
+fn verify_catches_a_planted_codegen_bug() {
+    let v = verify_run(200, true);
+    assert!(v.mismatches > 0, "a miscompiled ADDU went unnoticed");
+}

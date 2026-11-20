@@ -8,8 +8,10 @@
 mod ctx;
 mod emit;
 mod helpers;
+mod verify;
 
 pub use ctx::JitCtx;
+pub use verify::Verify;
 pub use emit::{block_shape, emits_natively, BlockFn, Compiler, Insn};
 
 use cfinterp::Cpu;
@@ -45,7 +47,7 @@ impl Default for Jit {
 }
 
 /// The physical RDRAM address of a kseg0/kseg1 code address, if it is one.
-fn code_pa(va: u64) -> Option<usize> {
+pub(crate) fn code_pa(va: u64) -> Option<usize> {
     let v = va as u32;
     if (va as i64) != (v as i32 as i64) || v & 3 != 0 {
         return None;
@@ -79,6 +81,18 @@ impl Jit {
     /// Instructions emitted natively / as helper calls, over all blocks.
     pub fn insn_counts(&self) -> (u64, u64) {
         (self.compiler.native_insns, self.compiler.helper_insns)
+    }
+
+    /// A recompiler whose native stores journal what they overwrite.
+    pub(crate) fn journaling() -> Jit {
+        let mut j = Jit::new();
+        j.compiler.journal = true;
+        j
+    }
+
+    pub(crate) fn plant_addu_as_subu(&mut self, on: bool) {
+        self.compiler.plant_addu_as_subu = on;
+        self.forget_blocks();
     }
 
     /// Forgets every compiled block (the code at those addresses changed).
