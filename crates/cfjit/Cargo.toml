@@ -1,0 +1,20 @@
+[package]
+name = "cfjit"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Recompiles the game's MIPS code to native code with Cranelift, block by block"
+
+[dependencies]
+cfinterp = { path = "../cfinterp" }
+n64rt = { path = "../n64rt" }
+vr4300 = { path = "../vr4300" }
+cranelift-codegen = "0.120"
+cranelift-frontend = "0.120"
+cranelift-jit = "0.120"
+cranelift-module = "0.120"
+cranelift-native = "0.120"
+
+[dev-dependencies]
+n64rom = { path = "../n64rom" }
