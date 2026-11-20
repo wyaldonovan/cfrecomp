@@ -19,6 +19,16 @@ fn clamp16(v: i32) -> i16 {
     v.clamp(i16::MIN as i32, i16::MAX as i32) as i16
 }
 
+/// One order-2 prediction step (VADPCM and the pole filter), in a 64-bit
+/// accumulator like the RSP's wide one, saturated to 16 bits.
+fn predict(j: usize, ix: &[i32; 8], book1: &[i32; 8], book2: &[i32; 8], l1: i16, l2: i16) -> i16 {
+    let mut acc = ((ix[j] as i64) << 11) + book1[j] as i64 * l1 as i64 + book2[j] as i64 * l2 as i64;
+    for k in 0..j {
+        acc += book2[j - 1 - k] as i64 * ix[k] as i64;
+    }
+    (acc >> 11).clamp(i16::MIN as i64, i16::MAX as i64) as i16
+}
+
 /// 64 phases x 4 taps of Catmull-Rom weights in Q15, each phase summing to
 /// exactly 32768 so a constant signal stays constant.
 fn resample_table() -> [[i32; 4]; 64] {
@@ -200,11 +210,7 @@ impl AudioState {
                     *x = (((n as i32) << 28) >> 28) << scale;
                 }
                 for j in 0..8 {
-                    let mut acc = (ix[j] << 11) + book1[j] * l1 as i32 + book2[j] * l2 as i32;
-                    for k in 0..j {
-                        acc += book2[j - 1 - k] * ix[k];
-                    }
-                    let s = clamp16(acc >> 11);
+                    let s = predict(j, &ix, &book1, &book2, l1, l2);
                     self.set(dst + (half * 8 + j) * 2, s);
                     last[half * 8 + j] = s;
                 }
@@ -330,11 +336,7 @@ impl AudioState {
         for g in 0..self.count.div_ceil(16) {
             let ix: [i32; 8] = std::array::from_fn(|j| (self.get(self.input + (g * 8 + j) * 2) as i32 * gain as i32) >> 14);
             for j in 0..8 {
-                let mut acc = (ix[j] << 11) + book1[j] * l1 as i32 + book2[j] * l2 as i32;
-                for k in 0..j {
-                    acc += book2[j - 1 - k] * ix[k];
-                }
-                let s = clamp16(acc >> 11);
+                let s = predict(j, &ix, &book1, &book2, l1, l2);
                 self.set(self.output + (g * 8 + j) * 2, s);
                 last[j + 8 * (g % 2)] = s;
             }

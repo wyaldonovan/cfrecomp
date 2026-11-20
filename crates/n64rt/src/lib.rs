@@ -56,7 +56,7 @@ pub struct Machine {
     pub idle_skip: bool,
     /// Instructions skipped in idle loops so far.
     pub idle_skipped: u64,
-    idle_cache: std::collections::HashMap<(u32, u32), Option<idle::IdleLoop>>,
+    idle_cache: idle::IdleCache,
     /// The last idle-loop top reached, and when.
     idle_last: (u32, u64),
 }
@@ -144,21 +144,18 @@ impl Machine {
     /// could change what it reads: the next event, the VI interrupt, the
     /// Count/Compare interrupt, or `limit`.
     fn skip_idle(&mut self, top: u32, slot: u32, limit: u64) {
-        let key = (top, slot);
-        if !self.idle_cache.contains_key(&key) {
-            let words: Vec<u32> = (top..=slot)
-                .step_by(4)
-                .map(|va| match va {
-                    0x8000_0000..=0xBFFF_FFFF => {
-                        let pa = (va & 0x1FFF_FFFF) as usize;
-                        self.bus.rdram.get(pa..pa + 4).map_or(0, |b| u32::from_be_bytes(b.try_into().unwrap()))
-                    }
-                    _ => 0x7C00_0000, // not RAM we can read safely: never idle
-                })
-                .collect();
-            self.idle_cache.insert(key, idle::analyze(top, &words));
-        }
-        let Some(l) = self.idle_cache[&key].as_ref() else { return };
+        let words: Vec<u32> = (top..=slot)
+            .step_by(4)
+            .map(|va| match va {
+                0x8000_0000..=0xBFFF_FFFF => {
+                    let pa = (va & 0x1FFF_FFFF) as usize;
+                    self.bus.rdram.get(pa..pa + 4).map_or(0, |b| u32::from_be_bytes(b.try_into().unwrap()))
+                }
+                _ => 0x7C00_0000, // not RAM we can read safely: never idle
+            })
+            .collect();
+        // Checked against the words on every lookup: code can be overwritten.
+        let Some(l) = self.idle_cache.get(top, slot, &words).cloned() else { return };
         // Only after one whole uninterrupted pass with the RAM as it is now:
         // an interrupt may have changed it mid-pass, and the pass that saw
         // the old values says nothing about the next one.
@@ -235,15 +232,13 @@ impl Machine {
         }
     }
 
-    /// SHA-256 of the game's RAM and CPU registers.
-    pub fn ram_hash(&self) -> [u8; 32] {
+    /// SHA-256 of everything the game can observe: RAM, every CPU, COP0 and
+    /// FPU register, and the device state (registers, queues, pending events).
+    pub fn state_hash(&self) -> [u8; 32] {
         let mut h = Sha256::new();
         h.update(&self.bus.rdram[..RDRAM_SIZE]);
-        for r in self.cpu.gpr {
-            h.update(r.to_le_bytes());
-        }
-        h.update(self.cpu.pc().to_le_bytes());
-        h.update(self.cpu.cycles.to_le_bytes());
+        h.update(self.cpu.state_bytes());
+        h.update(self.bus.state_bytes());
         h.finalize().into()
     }
 }

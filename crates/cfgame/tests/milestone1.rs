@@ -54,5 +54,5 @@ fn reaches_title_with_picture_and_sound() {
     for _ in 0..TITLE_FRAME {
         again.run_frame(NO_PADS);
     }
-    assert_eq!(m.ram_hash(), again.ram_hash(), "two runs differ");
+    assert_eq!(m.state_hash(), again.state_hash(), "two runs differ");
 }

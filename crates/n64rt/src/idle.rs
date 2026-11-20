@@ -3,6 +3,7 @@
 //! nothing they read can change, so the machine moves time straight on to
 //! it: exactly what stepping the loop would have done, minus the work.
 
+use std::collections::HashMap;
 use vr4300::{decode, Op};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -92,4 +93,23 @@ pub fn analyze(top: u32, words: &[u32]) -> Option<IdleLoop> {
         }
     }
     Some(IdleLoop { len: words.len() as u64, loads })
+}
+
+/// Idle-loop analyses by (top, delay slot), each kept with the code words it
+/// was made from. Code can be overwritten (overlays), so every lookup
+/// compares the words and analyses again when they changed.
+#[derive(Debug, Clone, Default)]
+pub struct IdleCache {
+    map: HashMap<(u32, u32), (Vec<u32>, Option<IdleLoop>)>,
+}
+
+impl IdleCache {
+    pub fn get(&mut self, top: u32, slot: u32, words: &[u32]) -> Option<&IdleLoop> {
+        let key = (top, slot);
+        let stale = self.map.get(&key).is_none_or(|(w, _)| w.as_slice() != words);
+        if stale {
+            self.map.insert(key, (words.to_vec(), analyze(top, words)));
+        }
+        self.map[&key].1.as_ref()
+    }
 }

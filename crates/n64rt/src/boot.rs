@@ -9,6 +9,8 @@ use std::fmt;
 #[derive(Debug)]
 pub enum BootError {
     UnsupportedCic(u32),
+    /// The header's entry point is not where the boot code could copy the game.
+    BadEntry(u32),
 }
 
 impl fmt::Display for BootError {
@@ -16,7 +18,11 @@ impl fmt::Display for BootError {
         match self {
             BootError::UnsupportedCic(crc) => write!(
                 f,
-                "this ROM's boot code (CRC {crc:08X}) is not the CIC-6102 one Clay Fighter: Sculptor's Cut uses"
+                "this ROM's boot code (CRC {crc:08X}) is not the CIC-6102 one of Clay Fighter: Sculptor's Cut (USA), code NC2E: a different game or a bad dump"
+            ),
+            BootError::BadEntry(e) => write!(
+                f,
+                "this ROM's entry point ({e:08X}) is invalid, a bad dump? Expected Clay Fighter: Sculptor's Cut (USA), code NC2E"
             ),
         }
     }
@@ -38,6 +44,9 @@ pub fn boot(rom: &Rom, cpu: &mut Cpu, bus: &mut N64Bus) -> Result<(), BootError>
 
     // IPL3 copies 1 MB of the game from ROM 0x1000 to its entry point.
     let dst = (entry & 0x1FFF_FFFF) as usize;
+    if !(0x8000_0000..0xC000_0000).contains(&entry) || dst + 0x10_0000 > crate::bus::RDRAM_SIZE {
+        return Err(BootError::BadEntry(entry));
+    }
     let end = bytes.len().min(0x10_1000);
     bus.rdram[dst..dst + (end - 0x1000)].copy_from_slice(&bytes[0x1000..end]);
     // The ROM header and boot code stay in DMEM.

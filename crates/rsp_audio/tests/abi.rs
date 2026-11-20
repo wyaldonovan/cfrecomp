@@ -259,3 +259,32 @@ fn unknown_command_is_skipped() {
     m.run(&mut st, &c);
     assert_eq!(m.get16(0x3000, 2), vec![3, 4]);
 }
+
+#[test]
+fn adpcm_and_polef_saturate_instead_of_overflowing() {
+    let mut m = Mem::new();
+    let mut st = AudioState::default();
+    m.put16(0x4000, &[i16::MAX; 16]);
+    let mut hist = vec![i16::MAX; 16];
+    hist[14] = i16::MAX;
+    m.put16(0x5000, &hist);
+    // Scale 12, every nibble 7: the largest residuals with the largest book.
+    m.0[0x2000..0x2009].copy_from_slice(&[0xC0, 0x77, 0x77, 0x77, 0x77, 0x77, 0x77, 0x77, 0x77]);
+    let c = vec![
+        (0x0B00_0020, 0x4000),
+        setbuff(0x100, 0, 9),
+        loadbuff(0x2000),
+        setbuff(0x100, 0x200, 32),
+        (0x0100_0000, 0x5000),
+        setbuff(0, 0x200, 32),
+        savebuff(0x3000),
+        // The pole filter over the decoded (saturated) samples, gain max.
+        setbuff(0x200, 0x300, 32),
+        (0x0E00_7FFF, 0x5100),
+        setbuff(0, 0x300, 32),
+        savebuff(0x3100),
+    ];
+    m.run(&mut st, &c);
+    assert!(m.get16(0x3000, 16).iter().all(|&s| s == i16::MAX), "adpcm saturated: {:?}", m.get16(0x3000, 16));
+    assert!(m.get16(0x3100, 16).iter().all(|&s| s == i16::MAX), "polef saturated: {:?}", m.get16(0x3100, 16));
+}

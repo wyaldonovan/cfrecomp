@@ -35,6 +35,12 @@ pub enum RomError {
     WrongGame { code: [u8; 4], name: String },
 }
 
+/// SHA-256 of the known good USA dump (big-endian). A hash, not ROM data.
+const KNOWN_USA_SHA256: [u8; 32] = [
+    0x9c, 0xce, 0xbc, 0x31, 0x7b, 0x7e, 0xe8, 0x92, 0xbe, 0x3b, 0xdc, 0x0d, 0x1c, 0x8a, 0xe4, 0x66, 0x87, 0x99, 0x59,
+    0x08, 0xed, 0x51, 0xeb, 0xd5, 0x8d, 0x68, 0x55, 0xe5, 0xe2, 0x5a, 0xbd, 0x7f,
+];
+
 const EXPECTED: &str = "Clay Fighter: Sculptor's Cut (USA), code NC2E";
 const CIC_6102_CRC: u32 = 0x90BB_6CB5;
 
@@ -129,6 +135,11 @@ impl Rom {
     /// has the same identity.
     pub fn identity(&self) -> [u8; 32] {
         Sha256::digest(&self.bytes).into()
+    }
+
+    /// Whether this is the known good USA dump, byte for byte.
+    pub fn is_known_good(&self) -> bool {
+        self.identity() == KNOWN_USA_SHA256
     }
 
     pub fn check_clay_fighter(&self) -> Result<(), RomError> {

@@ -67,5 +67,10 @@ fn users_rom() {
     r.check_clay_fighter().unwrap();
     assert!(matches!(r.cic(), Cic::Cic6102), "{:?}", r.cic());
     assert_eq!(r.bytes().len(), 16 * 1024 * 1024);
-    assert_eq!(r.identity(), r.identity());
+    assert!(r.is_known_good(), "your ROM should be the known good USA dump");
+}
+
+#[test]
+fn synthetic_rom_is_not_the_known_good_dump() {
+    assert!(!Rom::from_bytes(synth()).unwrap().is_known_good());
 }

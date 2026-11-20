@@ -57,7 +57,7 @@ impl Rsp {
             }
             0xF0 => {
                 let tile = ((w1 >> 24) & 7) as usize;
-                let count = ((w1 >> 14) & 0x3FF) - ((w0 >> 14) & 0x3FF) + 1;
+                let count = ((w1 >> 14) & 0x3FF).saturating_sub((w0 >> 14) & 0x3FF) + 1;
                 st.rdp.load_tlut(rdram, tile, (w0 >> 14) & 0x3FF, count);
             }
             0xF2 => {

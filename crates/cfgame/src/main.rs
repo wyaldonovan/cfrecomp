@@ -87,6 +87,12 @@ fn main() -> ExitCode {
             return ExitCode::from(1);
         }
     };
+    if !rom.is_known_good() {
+        eprintln!(
+            "cfgame: warning: this ROM is not the known good dump of Clay Fighter: Sculptor's Cut (USA), code NC2E; \
+             it may be a bad or modified dump, and online play will refuse it"
+        );
+    }
     let mut m = match Machine::boot(rom) {
         Ok(m) => m,
         Err(e) => {

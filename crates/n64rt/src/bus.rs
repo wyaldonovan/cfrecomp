@@ -76,6 +76,62 @@ impl N64Bus {
         }
     }
 
+    /// Device state the game can observe (not RDRAM), as bytes in a fixed
+    /// order: for state hashes and checksums.
+    pub fn state_bytes(&self) -> Vec<u8> {
+        let mut b = Vec::with_capacity(16 * 1024);
+        b.extend_from_slice(&self.dmem);
+        b.extend_from_slice(&self.imem);
+        b.extend_from_slice(&self.pif.ram);
+        let mut u = |v: u64| b.extend_from_slice(&v.to_le_bytes());
+        for v in [self.mi.mode, self.mi.intr, self.mi.mask] {
+            u(v as u64);
+        }
+        for r in self.vi.regs {
+            u(r as u64);
+        }
+        u(self.vi.field_start);
+        u(self.vi.field as u64);
+        for v in [self.pi.dram_addr, self.pi.cart_addr, self.pi.busy as u32] {
+            u(v as u64);
+        }
+        for t in self.pi.timing {
+            u(t as u64);
+        }
+        for v in [self.si.dram_addr, self.si.busy as u32] {
+            u(v as u64);
+        }
+        for v in [self.ai.dram_addr, self.ai.control, self.ai.dacrate, self.ai.bitrate, self.ai.queue.len() as u32] {
+            u(v as u64);
+        }
+        for (a, l) in &self.ai.queue {
+            u(*a as u64);
+            u(*l as u64);
+        }
+        for v in [self.sp.mem_addr, self.sp.dram_addr, self.sp.status, self.sp.semaphore as u32, self.sp.pc] {
+            u(v as u64);
+        }
+        for v in [self.dp.start, self.dp.end, self.dp.current, self.dp.status] {
+            u(v as u64);
+        }
+        for p in self.pif.pads {
+            u(p.buttons as u64);
+            u(p.x as u8 as u64);
+            u(p.y as u8 as u64);
+        }
+        for p in self.pif.present {
+            u(p as u64);
+        }
+        u(self.now);
+        u(self.events.len() as u64);
+        for (t, s, e) in &self.events {
+            u(*t);
+            u(*s);
+            u(*e as u64);
+        }
+        b
+    }
+
     /// Raises an MI interrupt source (`MI_INTR_*`).
     pub fn raise(&mut self, bit: u32) {
         self.mi.intr |= bit;
@@ -297,14 +353,18 @@ impl N64Bus {
             0x04 => {
                 // PIF RAM -> RDRAM
                 let d = self.si.dram_addr as usize;
-                self.rdram[d..d + 64].copy_from_slice(&self.pif.ram);
+                for (i, &b) in self.pif.ram.iter().enumerate() {
+                    self.rdram[(d + i) & 0x7F_FFFF] = b;
+                }
                 self.si.busy = true;
                 self.schedule(SI_DMA_CYCLES, Event::SiDone);
             }
             0x10 => {
                 // RDRAM -> PIF RAM, then the PIF answers the commands.
                 let d = self.si.dram_addr as usize;
-                self.pif.ram.copy_from_slice(&self.rdram[d..d + 64]);
+                for i in 0..64 {
+                    self.pif.ram[i] = self.rdram[(d + i) & 0x7F_FFFF];
+                }
                 self.pif.run();
                 self.si.busy = true;
                 self.schedule(SI_DMA_CYCLES, Event::SiDone);

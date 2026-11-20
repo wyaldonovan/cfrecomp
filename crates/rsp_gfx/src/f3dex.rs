@@ -174,7 +174,8 @@ impl Rsp {
                 0xB9 | 0xBA => {
                     let shift = (w0 >> 8) & 0xFF;
                     let len = w0 & 0xFF;
-                    let mask = (((1u64 << len) - 1) << shift) as u32;
+                    // The game supplies both; anything past bit 31 selects nothing.
+                    let mask = ((((1u64 << len.min(32)) - 1) << shift.min(32)) & 0xFFFF_FFFF) as u32;
                     let r = if cmd == 0xB9 { &mut st.rdp.other_l } else { &mut st.rdp.other_h };
                     *r = (*r & !mask) | (w1 & mask);
                 }

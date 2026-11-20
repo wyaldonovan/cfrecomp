@@ -314,3 +314,17 @@ fn runaway_list_stops() {
     m.words(0x1000, &[(0x0601_0000, 0x1000)]); // branches to itself forever
     m.run(&mut GfxState::default());
 }
+
+#[test]
+fn other_mode_with_wide_shift_or_length_does_not_panic() {
+    let mut m = Mem::new();
+    m.words(0x1000, &[(0xB900_0000 | 64, u32::MAX), (0xBA00_0000 | (200 << 8) | 8, 0), (0xB900_0000 | (40 << 8) | 40, 1), ENDDL]);
+    m.run(&mut GfxState::default());
+}
+
+#[test]
+fn load_tlut_with_a_reversed_range_does_not_panic() {
+    let mut m = Mem::new();
+    m.words(0x1000, &[(0xF000_0000 | (10 << 14), (7 << 24) | (2 << 14)), ENDDL]);
+    m.run(&mut GfxState::default());
+}

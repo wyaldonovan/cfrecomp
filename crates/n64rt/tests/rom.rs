@@ -47,7 +47,7 @@ fn same_inputs_same_ram() {
         a.run_frame(NO_PADS);
         b.run_frame(NO_PADS);
     }
-    assert_eq!(a.ram_hash(), b.ram_hash());
+    assert_eq!(a.state_hash(), b.state_hash());
 }
 
 #[test]
@@ -80,7 +80,7 @@ fn idle_skipping_changes_nothing() {
     }
     assert!(a.idle_skipped > 0, "the skip never fired");
     assert_eq!(b.idle_skipped, 0);
-    assert_eq!(a.ram_hash(), b.ram_hash());
+    assert_eq!(a.state_hash(), b.state_hash());
 }
 
 #[test]
@@ -91,4 +91,43 @@ fn wrong_boot_chip_is_refused() {
     bytes[0x40] ^= 0xFF;
     let err = Machine::boot(Rom::from_bytes(bytes).unwrap()).err().expect("refused");
     assert!(err.to_string().contains("6102"), "{err}");
+    assert!(err.to_string().contains("NC2E"), "{err}");
+}
+
+#[test]
+#[ignore]
+fn bad_entry_point_is_refused_not_a_panic() {
+    let path = std::env::var("CF_ROM").expect("set CF_ROM");
+    let mut bytes = std::fs::read(path).unwrap();
+    // The entry point is outside the boot-code CRC: a bad dump can pass that.
+    bytes[8..12].copy_from_slice(&0x8078_0000u32.to_be_bytes());
+    let err = Machine::boot(Rom::from_bytes(bytes).unwrap()).err().expect("refused");
+    assert!(err.to_string().contains("NC2E"), "{err}");
+}
+
+#[test]
+#[ignore]
+fn state_hash_covers_cpu_and_devices() {
+    let pair = || {
+        let (mut a, mut b) = (machine(), machine());
+        for _ in 0..5 {
+            a.run_frame(NO_PADS);
+            b.run_frame(NO_PADS);
+        }
+        assert_eq!(a.state_hash(), b.state_hash());
+        (a, b)
+    };
+    let changes: [(&str, fn(&mut Machine)); 6] = [
+        ("hi", |m| m.cpu.hi ^= 1),
+        ("count", |m| m.cpu.cop0.count ^= 1),
+        ("random", |m| m.cpu.cop0.random ^= 1),
+        ("fpu", |m| m.cpu.fpu.fgr[3] ^= 1),
+        ("mi mask", |m| m.bus.mi.mask ^= 1),
+        ("ai rate", |m| m.bus.ai.dacrate ^= 1),
+    ];
+    for (name, change) in changes {
+        let (mut a, b) = pair();
+        change(&mut a);
+        assert_ne!(a.state_hash(), b.state_hash(), "{name} is not in the hash");
+    }
 }

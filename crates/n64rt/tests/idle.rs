@@ -1,13 +1,14 @@
-use n64rt::idle::analyze;
+use n64rt::idle::{analyze, IdleCache};
 
 const NOP: u32 = 0;
-const VBLANK_WAIT: [u32; 7] = [0x8CA2_0000, 0x14C2_0005, NOP, 0x8C83_196C, 0x8CA2_0004, 0x1062_FFFA, NOP];
+// A synthetic wait of the same shape as the game's frame wait (our own
+// registers and offsets; nothing copied from the game):
+//   lw t1,0(a3); bne t2,t1,out; nop; lw t3,0x40(t4); lw t1,4(a3); beq t3,t1,top; nop
+const WAIT: [u32; 7] = [0x8CE9_0000, 0x1549_0005, NOP, 0x8D8B_0040, 0x8CE9_0004, 0x1169_FFFA, NOP];
 
 #[test]
-fn the_games_vblank_wait_is_idle() {
-    // 80048700: lw v0,0(a1); bne a2,v0,out; nop; lw v1,6508(a0);
-    //           lw v0,4(a1); beq v1,v0,top; nop
-    let l = analyze(0x8004_8700, &VBLANK_WAIT).expect("idle");
+fn a_frame_wait_is_idle() {
+    let l = analyze(0x8001_0000, &WAIT).expect("idle");
     assert_eq!(l.len, 7);
     assert_eq!(l.loads.len(), 3);
 }
@@ -23,7 +24,7 @@ fn jump_to_self_is_idle() {
 fn not_a_loop_when_the_last_branch_goes_elsewhere() {
     // The same words seen from a different top: the beq does not come back
     // here, so this is not a loop (a jr ra into a caller looks like this).
-    assert!(analyze(0x8004_8704, &VBLANK_WAIT[1..]).is_none());
+    assert!(analyze(0x8001_0004, &WAIT[1..]).is_none());
     assert!(analyze(0x8000_0670, &[0x0800_01A0, NOP]).is_none());
 }
 
@@ -62,4 +63,15 @@ fn loop_whose_load_base_changes_is_not_idle() {
 fn branch_likely_is_not_idle() {
     // lw v0,0(a1) ; beql v0,zero,top ; nop
     assert!(analyze(0x8000_6000, &[0x8CA2_0000, 0x5040_FFFE, NOP]).is_none());
+}
+
+#[test]
+fn cache_reanalyses_when_the_code_at_an_address_changes() {
+    let mut c = IdleCache::default();
+    // lw t0,8(a2) ; beq t0,zero,top ; nop  - idle
+    assert!(c.get(0x8000_1000, 0x8000_1008, &[0x8CC8_0008, 0x1100_FFFE, NOP]).is_some());
+    // Same place, new code (an overlay): addiu t0,t0,-1 ; bnez t0,top ; nop
+    assert!(c.get(0x8000_1000, 0x8000_1008, &[0x2508_FFFF, 0x1500_FFFE, NOP]).is_none());
+    // And back.
+    assert!(c.get(0x8000_1000, 0x8000_1008, &[0x8CC8_0008, 0x1100_FFFE, NOP]).is_some());
 }

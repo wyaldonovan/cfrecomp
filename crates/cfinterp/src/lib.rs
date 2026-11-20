@@ -127,6 +127,58 @@ impl Cpu {
         self.tick();
     }
 
+    /// Every piece of CPU state the game can observe, as bytes in a fixed
+    /// order: for state hashes and checksums.
+    pub fn state_bytes(&self) -> Vec<u8> {
+        let mut b = Vec::with_capacity(1024);
+        let mut u = |v: u64| b.extend_from_slice(&v.to_le_bytes());
+        for r in self.gpr {
+            u(r);
+        }
+        for v in [self.hi, self.lo, self.pc, self.next_pc, self.delay as u64, self.cycles, self.llbit as u64] {
+            u(v);
+        }
+        let c = &self.cop0;
+        for v in [
+            c.index as u64,
+            c.random as u64,
+            c.entry_lo0,
+            c.entry_lo1,
+            c.context,
+            c.page_mask as u64,
+            c.wired as u64,
+            c.bad_vaddr,
+            c.count as u64,
+            c.entry_hi,
+            c.compare as u64,
+            c.status as u64,
+            c.cause as u64,
+            c.epc,
+            c.prid as u64,
+            c.config as u64,
+            c.lladdr as u64,
+            c.watch_lo as u64,
+            c.watch_hi as u64,
+            c.xcontext,
+            c.tag_lo as u64,
+            c.tag_hi as u64,
+            c.error_epc,
+            c.latch,
+        ] {
+            u(v);
+        }
+        for t in &c.tlb {
+            for v in [t.page_mask as u64, t.entry_hi, t.lo0, t.lo1, t.global as u64] {
+                u(v);
+            }
+        }
+        for r in self.fpu.fgr {
+            u(r);
+        }
+        u(self.fpu.fcr31 as u64);
+        b
+    }
+
     /// Moves time on by `n` instructions that change nothing else, exactly as
     /// stepping an idle loop `n` times would. The caller keeps `n` below
     /// `cycles_until_compare()` and every other event, so nothing is missed.

@@ -236,3 +236,14 @@ fn ai_buffer_queue_and_samples() {
     assert_eq!((s[0], s[1], s[14], s[15]), (0, 100, 7, 107));
     assert_eq!(b.ai.sample_rate(), 48_681_812 / (48_681_812 / 32_000));
 }
+
+#[test]
+fn si_dma_wraps_at_the_end_of_rdram() {
+    let mut b = bus();
+    for addr in [0x7F_FFE0, 0xFF_FFE0] {
+        b.write32(SI_DRAM_ADDR, addr);
+        b.write32(SI_PIF_ADDR_WR64B, 0x1FC0_07C0);
+        b.write32(SI_DRAM_ADDR, addr);
+        b.write32(SI_PIF_ADDR_RD64B, 0x1FC0_07C0);
+    }
+}
