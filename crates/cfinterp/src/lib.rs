@@ -28,6 +28,22 @@ pub trait Bus {
     fn interrupt_pending(&self) -> bool;
 }
 
+/// Most instructions in one block.
+pub const BLOCK_MAX: u32 = 64;
+
+/// What one instruction did to control flow (see `Cpu::exec_one`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExecOutcome {
+    /// On to the next instruction.
+    Next,
+    /// A branch or jump: `target` is where execution goes after the delay
+    /// slot (the fall-through when not taken). For a not-taken branch-likely,
+    /// `likely_skip` is set: the slot is skipped and `target` is past it.
+    Branch { target: u64, likely_skip: bool },
+    /// An exception was raised, or `eret` returned: `pc` is already set.
+    Exception,
+}
+
 #[derive(Clone)]
 pub struct Cpu {
     pub gpr: [u64; 32],
@@ -47,6 +63,15 @@ pub struct Cpu {
     pub llbit: bool,
     /// Instructions we do not implement, executed so far.
     pub unimplemented: u32,
+    /// Take interrupts only at block boundaries (the machine's rule, shared
+    /// with the recompiler); off, any instruction may be interrupted.
+    pub block_irq: bool,
+    /// Instructions since the current block began (0: at a block boundary).
+    pub block_pos: u32,
+    /// The next instruction is a delay slot, which ends the block.
+    slot_pending: bool,
+    likely_skip: bool,
+    exc_taken: bool,
     logged: HashSet<u64>,
     logged_fpu: HashSet<u64>,
 }
@@ -78,6 +103,11 @@ impl Cpu {
             cycles: 0,
             llbit: false,
             unimplemented: 0,
+            block_irq: false,
+            block_pos: 0,
+            slot_pending: false,
+            likely_skip: false,
+            exc_taken: false,
             logged: HashSet::new(),
             logged_fpu: HashSet::new(),
         }
@@ -102,12 +132,9 @@ impl Cpu {
         } else {
             self.cop0.cause &= !CAUSE_IP2;
         }
-        let st = self.cop0.status;
-        if st & STATUS_IE != 0
-            && st & (STATUS_EXL | STATUS_ERL) == 0
-            && self.cop0.cause & st & 0xFF00 != 0
-        {
+        if (!self.block_irq || self.block_pos == 0) && self.interrupt_due() {
             self.exception(EXC_INT, false);
+            self.block_pos = 0;
             self.tick();
             return;
         }
@@ -115,6 +142,7 @@ impl Cpu {
             Ok(w) => w,
             Err(f) => {
                 self.fault(f);
+                self.block_pos = 0;
                 self.tick();
                 return;
             }
@@ -122,9 +150,73 @@ impl Cpu {
         self.pc = self.next_pc;
         self.next_pc = self.pc.wrapping_add(4);
         self.delay = false;
+        self.run(word, bus);
+    }
+
+    /// An enabled interrupt is pending (Cause.IP2 must already be current).
+    pub fn interrupt_due(&self) -> bool {
+        let st = self.cop0.status;
+        st & STATUS_IE != 0 && st & (STATUS_EXL | STATUS_ERL) == 0 && self.cop0.cause & st & 0xFF00 != 0
+    }
+
+    /// At a block boundary: takes a pending enabled interrupt, if any, as
+    /// `step` would. Returns whether one was taken.
+    pub fn take_interrupt(&mut self, bus: &mut impl Bus) -> bool {
+        if bus.interrupt_pending() {
+            self.cop0.cause |= CAUSE_IP2;
+        } else {
+            self.cop0.cause &= !CAUSE_IP2;
+        }
+        if !self.interrupt_due() {
+            return false;
+        }
+        self.cur_pc = self.pc;
+        self.cur_delay = self.delay;
+        self.exception(EXC_INT, false);
+        self.block_pos = 0;
+        self.tick();
+        true
+    }
+
+    /// Executes `word` (already fetched; `pc`/`next_pc` advanced) and keeps
+    /// the block bookkeeping: shared by `step` and `exec_one`.
+    fn run(&mut self, word: u32, bus: &mut impl Bus) {
+        let pos = self.block_pos;
+        let was_slot = std::mem::replace(&mut self.slot_pending, false);
+        self.exc_taken = false;
+        self.likely_skip = false;
         self.exec(decode(word), word, bus);
         self.gpr[0] = 0;
         self.tick();
+        let ends = self.exc_taken || was_slot || self.likely_skip || (pos + 1 >= BLOCK_MAX && !self.slot_pending);
+        if ends {
+            self.slot_pending = false;
+        }
+        self.block_pos = if ends { 0 } else { pos + 1 };
+    }
+
+    /// Executes one instruction at `pc` (in a delay slot if `in_delay`), as
+    /// `step` would after fetching it, and says what it did to control flow.
+    /// For the recompiler's helpers.
+    pub fn exec_one(&mut self, bus: &mut impl Bus, pc: u64, word: u32, in_delay: bool) -> ExecOutcome {
+        self.cur_pc = pc;
+        self.cur_delay = in_delay;
+        self.pc = pc.wrapping_add(4);
+        self.next_pc = pc.wrapping_add(8);
+        self.delay = false;
+        if in_delay {
+            self.slot_pending = true;
+        }
+        self.run(word, bus);
+        if self.exc_taken {
+            ExecOutcome::Exception
+        } else if self.likely_skip {
+            ExecOutcome::Branch { target: self.pc, likely_skip: true }
+        } else if self.delay {
+            ExecOutcome::Branch { target: self.next_pc, likely_skip: false }
+        } else {
+            ExecOutcome::Next
+        }
     }
 
     /// Every piece of CPU state the game can observe, as bytes in a fixed
@@ -135,7 +227,17 @@ impl Cpu {
         for r in self.gpr {
             u(r);
         }
-        for v in [self.hi, self.lo, self.pc, self.next_pc, self.delay as u64, self.cycles, self.llbit as u64] {
+        for v in [
+            self.hi,
+            self.lo,
+            self.pc,
+            self.next_pc,
+            self.delay as u64,
+            self.cycles,
+            self.llbit as u64,
+            self.block_pos as u64,
+            self.slot_pending as u64,
+        ] {
             u(v);
         }
         let c = &self.cop0;
@@ -229,6 +331,8 @@ impl Cpu {
 
     /// Raises exception `code` for the current instruction.
     pub(crate) fn exception(&mut self, code: u32, refill: bool) {
+        self.exc_taken = true;
+        self.slot_pending = false;
         let c = &mut self.cop0;
         let vector = if refill && c.status & STATUS_EXL == 0 { 0x000 } else { 0x180 };
         if c.status & STATUS_EXL == 0 {
@@ -276,12 +380,15 @@ impl Cpu {
         if taken {
             self.next_pc = target;
             self.delay = true;
+            self.slot_pending = true;
         } else if likely {
             // Skip the delay slot.
             self.pc = self.next_pc;
             self.next_pc = self.pc.wrapping_add(4);
+            self.likely_skip = true;
         } else {
             self.delay = true;
+            self.slot_pending = true;
         }
     }
 
@@ -713,6 +820,7 @@ impl Cpu {
                     self.set_pc(self.cop0.epc);
                 }
                 self.llbit = false;
+                self.exc_taken = true; // control moved: the block ends
             }
 
             Mfc1 { .. } | Dmfc1 { .. } | Cfc1 { .. } | Mtc1 { .. } | Dmtc1 { .. } | Ctc1 { .. }

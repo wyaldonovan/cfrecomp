@@ -8,3 +8,6 @@ description = "Reference interpreter of the VR4300: the oracle the recompiled co
 
 [dependencies]
 vr4300 = { path = "../vr4300" }
+
+[dev-dependencies]
+vr4300 = { path = "../vr4300" }

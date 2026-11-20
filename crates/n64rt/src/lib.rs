@@ -66,6 +66,8 @@ impl Machine {
         let mut cpu = Cpu::new();
         let mut bus = N64Bus::new(Rom::from_bytes(rom.bytes().to_vec()).expect("already a valid ROM"));
         boot::boot(&rom, &mut cpu, &mut bus)?;
+        // Interrupts at block boundaries: the rule the recompiler shares.
+        cpu.block_irq = true;
         Ok(Machine {
             cpu,
             bus,
@@ -92,16 +94,12 @@ impl Machine {
         let end = start + CYCLES_PER_FIELD;
         self.bus.vi.field_start = start;
         self.bus.vi.field ^= 1;
-        let vi_at = start + self.bus.vi.intr_offset();
-        let mut vi_done = false;
+        let vi_offset = self.bus.vi.intr_offset();
+        self.bus.schedule(vi_offset, Event::Vi);
         while self.cpu.cycles < end {
             let before = self.cpu.pc();
             self.cpu.step(&mut self.bus);
             self.bus.now = self.cpu.cycles;
-            if !vi_done && self.bus.now >= vi_at {
-                vi_done = true;
-                self.bus.raise(MI_INTR_VI);
-            }
             if self.bus.next_event().is_some_and(|t| t <= self.bus.now) {
                 self.bus.run_events();
             }
@@ -111,8 +109,7 @@ impl Machine {
             }
             let after = self.cpu.pc();
             if self.idle_skip && after < before && before - after < 64 {
-                let limit = if vi_done { end } else { end.min(vi_at) };
-                self.skip_idle(after as u32, before as u32, limit);
+                self.skip_idle(after as u32, before as u32, end);
             }
         }
         self.frame += 1;

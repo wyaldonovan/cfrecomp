@@ -247,3 +247,16 @@ fn si_dma_wraps_at_the_end_of_rdram() {
         b.write32(SI_PIF_ADDR_RD64B, 0x1FC0_07C0);
     }
 }
+
+#[test]
+fn vi_interrupt_is_an_event() {
+    let mut b = bus();
+    b.now = 100;
+    b.schedule(50, Event::Vi);
+    b.now = 149;
+    b.run_events();
+    assert_eq!(b.mi.intr & MI_INTR_VI, 0);
+    b.now = 150;
+    b.run_events();
+    assert_ne!(b.mi.intr & MI_INTR_VI, 0);
+}

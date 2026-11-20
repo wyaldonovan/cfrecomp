@@ -23,6 +23,8 @@ pub enum Event {
     AiDone,
     SpDone,
     DpDone,
+    /// The VI reached the line the game asked to be interrupted at.
+    Vi,
 }
 
 #[derive(Clone)]
@@ -198,6 +200,7 @@ impl N64Bus {
                 }
             }
             Event::DpDone => self.raise(MI_INTR_DP),
+            Event::Vi => self.raise(MI_INTR_VI),
         }
     }
 

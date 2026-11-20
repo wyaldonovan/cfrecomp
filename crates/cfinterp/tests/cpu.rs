@@ -187,6 +187,141 @@ fn tlb_maps_kuseg() {
     assert_eq!(bus.word(0x4_0000), 0x1234_5678);
 }
 
+fn block_cpu() -> cfinterp::Cpu {
+    let mut c = cpu_at_reset();
+    c.block_irq = true;
+    c
+}
+
+#[test]
+fn interrupt_waits_for_the_block_boundary() {
+    // nop, nop, nop, beq $0,$0,+4 (to 0x80000020), slot nop; target: nops.
+    let mut bus = TestBus::new();
+    bus.put(0, &[NOP, NOP, NOP, i(0x04, 0, 0, 4), NOP]);
+    let mut cpu = block_cpu();
+    cpu.cop0.status = 0x0401; // IM2 + IE
+    cpu.step(&mut bus); // instruction 1
+    bus.irq = true; // raised while the block runs
+    for _ in 0..4 {
+        cpu.step(&mut bus); // instructions 2..4 and the delay slot
+        assert_ne!(cpu.pc(), 0xFFFF_FFFF_8000_0180, "no instruction of the block is interrupted");
+    }
+    assert_eq!(cpu.block_pos, 0, "the delay slot ended the block");
+    cpu.step(&mut bus);
+    assert_eq!(cpu.pc(), 0xFFFF_FFFF_8000_0180);
+    assert_eq!(cpu.cop0.epc, 0xFFFF_FFFF_8000_0020, "EPC is the branch target, a block start");
+}
+
+#[test]
+fn block_ends_at_64_instructions() {
+    let mut bus = TestBus::new();
+    let mut cpu = block_cpu();
+    for k in 1..64 {
+        cpu.step(&mut bus);
+        assert_eq!(cpu.block_pos, k);
+    }
+    cpu.step(&mut bus);
+    assert_eq!(cpu.block_pos, 0);
+}
+
+#[test]
+fn branch_at_the_cap_keeps_its_delay_slot_in_the_block() {
+    let mut words = vec![NOP; 63];
+    words.push(i(0x04, 0, 0, 4)); // instruction 64 is a branch
+    let mut bus = TestBus::new();
+    bus.put(0, &words);
+    let mut cpu = block_cpu();
+    for _ in 0..64 {
+        cpu.step(&mut bus);
+    }
+    assert_ne!(cpu.block_pos, 0, "the slot still belongs to this block");
+    cpu.step(&mut bus);
+    assert_eq!(cpu.block_pos, 0);
+}
+
+#[test]
+fn syscall_ends_a_block_and_the_handler_starts_one() {
+    let mut bus = TestBus::new();
+    bus.put(0, &[NOP, SYSCALL]);
+    let mut cpu = block_cpu();
+    cpu.step(&mut bus);
+    cpu.step(&mut bus);
+    assert_eq!(cpu.block_pos, 0);
+    assert_eq!(cpu.pc(), 0xFFFF_FFFF_8000_0180);
+}
+
+#[test]
+fn likely_branch_not_taken_ends_the_block() {
+    let mut bus = TestBus::new();
+    bus.put(0, &[addiu(AT, 0, 1), i(0x14, 0, AT, 2), NOP, NOP]);
+    let mut cpu = block_cpu();
+    cpu.step(&mut bus);
+    cpu.step(&mut bus); // beql not taken: the slot is skipped
+    assert_eq!(cpu.block_pos, 0);
+    assert_eq!(cpu.pc(), 0xFFFF_FFFF_8000_000C);
+}
+
+/// A small deterministic generator for random instruction tests.
+struct Rng(u64);
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+    fn pick<T: Copy>(&mut self, xs: &[T]) -> T {
+        xs[(self.next() % xs.len() as u64) as usize]
+    }
+}
+
+/// A random instruction from the integer, load/store, branch and COP1 move
+/// families, with random registers (load/store bases point into RAM).
+fn random_word(r: &mut Rng) -> u32 {
+    let reg = |r: &mut Rng| (r.next() % 32) as u32;
+    let imm = |r: &mut Rng| (r.next() as u16) as u32;
+    let special = [
+        0x00, 0x02, 0x03, 0x04, 0x06, 0x07, 0x10, 0x12, 0x18, 0x19, 0x1A, 0x1B, 0x1C, 0x1D, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26,
+        0x27, 0x2A, 0x2B, 0x2C, 0x2D, 0x2E, 0x2F, 0x38, 0x3A, 0x3B, 0x3C, 0x3E, 0x3F, 0x14, 0x16, 0x17,
+    ];
+    match r.next() % 6 {
+        0 => (reg(r) << 21) | (reg(r) << 16) | (reg(r) << 11) | (((r.next() % 32) as u32) << 6) | r.pick(&special),
+        1 => (r.pick(&[0x08u32, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F, 0x18, 0x19]) << 26) | (reg(r) << 21) | (reg(r) << 16) | imm(r),
+        2 => {
+            (r.pick(&[0x20u32, 0x21, 0x23, 0x24, 0x25, 0x27, 0x37, 0x28, 0x29, 0x2B, 0x3F, 0x22, 0x26, 0x2A, 0x2E]) << 26)
+                | (16 << 21)
+                | (reg(r) << 16)
+                | (imm(r) & 0x0FFF)
+        }
+        3 => (r.pick(&[0x04u32, 0x05, 0x06, 0x07, 0x14, 0x15]) << 26) | (reg(r) << 21) | (reg(r) << 16) | (imm(r) & 0x00FF),
+        4 => (0x01 << 26) | (reg(r) << 21) | (r.pick(&[0u32, 1, 2, 3, 0x10, 0x11]) << 16) | (imm(r) & 0x00FF),
+        _ => r.pick(&[0x4400_0000u32, 0x4480_0000]) | (reg(r) << 16) | ((r.next() % 32) as u32) << 11,
+    }
+}
+
+#[test]
+fn exec_one_matches_step() {
+    let mut r = Rng(0x1234_5678_9ABC_DEF1);
+    for case in 0..3000 {
+        let word = random_word(&mut r);
+        let mut bus = TestBus::new();
+        bus.put(0x100, &[word]);
+        let mut a = cpu_at_reset();
+        a.set_pc(0xFFFF_FFFF_8000_0100);
+        for g in 1..32 {
+            a.gpr[g] = r.next();
+        }
+        a.gpr[16] = 0xFFFF_FFFF_8001_0000; // load/store base: RAM
+        let mut b = a.clone();
+        let mut bus_b = TestBus::new();
+        bus_b.put(0x100, &[word]);
+        a.step(&mut bus);
+        let _ = b.exec_one(&mut bus_b, 0xFFFF_FFFF_8000_0100, word, false);
+        assert_eq!(a.state_bytes(), b.state_bytes(), "case {case}: word {word:08X} ({})", vr4300::disasm(0x8000_0100, word));
+        assert_eq!(bus.ram, bus_b.ram, "case {case}: memory, word {word:08X}");
+    }
+}
+
 #[test]
 fn advance_matches_stepping_a_self_loop() {
     // A nop, then `j .` (to 0x80000004) with a nop slot: whole iterations of
