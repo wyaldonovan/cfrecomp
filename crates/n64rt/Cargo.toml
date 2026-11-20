@@ -10,3 +10,4 @@ description = "N64 runtime: memory map, RCP devices, boot, frame loop"
 n64types = { path = "../n64types" }
 n64rom = { path = "../n64rom" }
 cfinterp = { path = "../cfinterp" }
+sha2 = "0.10"

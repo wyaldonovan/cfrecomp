@@ -44,6 +44,8 @@ pub struct N64Bus {
     events: Vec<(u64, u64, Event)>,
     seq: u64,
     pub unmapped: u32,
+    /// Writes to VI_V_CURRENT: VI interrupts the game acknowledged.
+    pub vi_acks: u64,
     logged: HashSet<u32>,
 }
 
@@ -66,6 +68,7 @@ impl N64Bus {
             events: Vec::new(),
             seq: 0,
             unmapped: 0,
+            vi_acks: 0,
             logged: HashSet::new(),
         }
     }
@@ -125,7 +128,9 @@ impl N64Bus {
                 }
             }
             Event::SpDone => {
-                self.sp.status |= SP_STATUS_HALT | SP_STATUS_BROKE;
+                // The microcode signals "task done" (signal 2) and breaks.
+                // Tasks always run to the end here, so they never yield.
+                self.sp.status |= SP_STATUS_HALT | SP_STATUS_BROKE | (SP_STATUS_SIG0 << 2);
                 if self.sp.status & SP_STATUS_INTR_BREAK != 0 {
                     self.raise(MI_INTR_SP);
                 }
@@ -183,6 +188,9 @@ impl N64Bus {
             0x0400_0000..=0x0400_0FFF => put32(&mut self.dmem, (pa & 0xFFF) as usize, v),
             0x0400_1000..=0x0400_1FFF => put32(&mut self.imem, (pa & 0xFFF) as usize, v),
             0x0404_0000..=0x0404_001F => {
+                if pa == SP_STATUS && std::env::var_os("CF_LOG_SP").is_some() {
+                    eprintln!("sp: status write {v:08X} at cycle {} (status was {:08X})", self.now, self.sp.status);
+                }
                 let (bit_set, bit_clear) = self.sp.write(pa, v, &mut self.rdram, &mut self.dmem, &mut self.imem);
                 if bit_set {
                     self.raise(MI_INTR_SP);
@@ -196,6 +204,7 @@ impl N64Bus {
             0x0430_0000..=0x0430_000F => self.mi.write(pa, v),
             0x0440_0000..=0x0440_0037 => {
                 if self.vi.write(pa, v) {
+                    self.vi_acks += 1;
                     self.lower(MI_INTR_VI);
                 }
             }

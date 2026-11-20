@@ -148,6 +148,20 @@ fn sp_starts_halted_and_clearing_halt_requests_a_task() {
 }
 
 #[test]
+fn finished_task_sets_task_done_and_interrupts() {
+    let mut b = bus();
+    b.write32(SP_STATUS, (1 << 8) | (1 << 13)); // interrupt on break, clear signal 2
+    b.write32(SP_STATUS, 1); // start
+    b.schedule(200, Event::SpDone);
+    b.now = 200;
+    b.run_events();
+    let s = b.read32(SP_STATUS);
+    assert_eq!(s & 3, 3, "halted and broke");
+    assert_ne!(s & (SP_STATUS_SIG0 << 2), 0, "signal 2: task done");
+    assert_ne!(b.mi.intr & MI_INTR_SP, 0);
+}
+
+#[test]
 fn sp_dma_copies_rdram_to_dmem() {
     let mut b = bus();
     b.write32(0x4000, 0x1122_3344);

@@ -1,0 +1,127 @@
+//! Clay Fighter: Sculptor's Cut, run from the player's own ROM.
+//!
+//! Headless: `cfgame --rom <path> --headless --frames <n> [--shot <png>]
+//! [--shot-every <k>] [--wav <path>] [--press <from>-<to>:<hexbits>]...`
+
+use n64rom::Rom;
+use n64rt::{Machine, PadState};
+use std::collections::HashSet;
+use std::process::ExitCode;
+
+struct Args {
+    rom: String,
+    headless: bool,
+    frames: u64,
+    shot: Option<String>,
+    shot_every: Option<u64>,
+    wav: Option<String>,
+    /// (first frame, last frame, buttons) held on controller 1.
+    presses: Vec<(u64, u64, u16)>,
+    scale: u32,
+}
+
+fn parse_args() -> Result<Args, String> {
+    let mut a = Args {
+        rom: String::new(),
+        headless: false,
+        frames: 600,
+        shot: None,
+        shot_every: None,
+        wav: None,
+        presses: Vec::new(),
+        scale: 2,
+    };
+    let mut it = std::env::args().skip(1);
+    while let Some(arg) = it.next() {
+        let mut val = || it.next().ok_or(format!("{arg} needs a value"));
+        match arg.as_str() {
+            "--rom" => a.rom = val()?,
+            "--headless" => a.headless = true,
+            "--frames" => a.frames = val()?.parse().map_err(|e| format!("--frames: {e}"))?,
+            "--shot" => a.shot = Some(val()?),
+            "--shot-every" => a.shot_every = Some(val()?.parse().map_err(|e| format!("--shot-every: {e}"))?),
+            "--wav" => a.wav = Some(val()?),
+            "--scale" => a.scale = val()?.parse().map_err(|e| format!("--scale: {e}"))?,
+            "--press" => {
+                let v = val()?;
+                let (range, bits) = v.split_once(':').ok_or("--press wants from-to:hexbits")?;
+                let (from, to) = range.split_once('-').ok_or("--press wants from-to:hexbits")?;
+                a.presses.push((
+                    from.parse().map_err(|e| format!("--press: {e}"))?,
+                    to.parse().map_err(|e| format!("--press: {e}"))?,
+                    u16::from_str_radix(bits, 16).map_err(|e| format!("--press: {e}"))?,
+                ));
+            }
+            other => return Err(format!("unknown argument {other}")),
+        }
+    }
+    if a.rom.is_empty() {
+        return Err("--rom <path to your Clay Fighter: Sculptor's Cut ROM> is required".into());
+    }
+    Ok(a)
+}
+
+fn pads_for(a: &Args, frame: u64) -> [PadState; 4] {
+    let mut pads = [PadState::default(); 4];
+    for &(from, to, bits) in &a.presses {
+        if (from..=to).contains(&frame) {
+            pads[0].buttons |= bits;
+        }
+    }
+    pads
+}
+
+fn main() -> ExitCode {
+    let args = match parse_args() {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("cfgame: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    let rom = match Rom::open(args.rom.as_ref()).and_then(|r| r.check_clay_fighter().map(|_| r)) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("cfgame: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    let mut m = match Machine::boot(rom) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("cfgame: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    if !args.headless {
+        eprintln!("cfgame: the window is not built yet; use --headless");
+        return ExitCode::from(2);
+    }
+    let started = std::time::Instant::now();
+    let mut origins = HashSet::new();
+    let mut origin_changes = 0u64;
+    let mut last_origin = 0u32;
+    let mut samples = 0usize;
+    for f in 0..args.frames {
+        let out = m.run_frame(pads_for(&args, f));
+        if out.vi.origin != last_origin {
+            origin_changes += 1;
+            last_origin = out.vi.origin;
+        }
+        origins.insert(out.vi.origin);
+        samples += out.samples.len();
+    }
+    let secs = started.elapsed().as_secs_f64();
+    println!("frames         {}", m.frame);
+    println!("instructions   {}", m.cpu.cycles);
+    println!("speed          {:.1} frames/s ({:.1} M instructions/s)", m.frame as f64 / secs, m.cpu.cycles as f64 / secs / 1e6);
+    println!("unimplemented  {}", m.cpu.unimplemented);
+    println!("unmapped       {}", m.bus.unmapped);
+    println!("vi acks        {}", m.bus.vi_acks);
+    println!("vi origins     {} distinct, {} changes", origins.len(), origin_changes);
+    println!("rsp tasks      gfx {} audio {} other {}", m.gfx_tasks, m.audio_tasks, m.other_tasks);
+    println!("audio samples  {samples}");
+    println!("pc             {:08X}", m.cpu.pc() as u32);
+    let _ = (&args.shot, args.shot_every, &args.wav, args.scale);
+    ExitCode::SUCCESS
+}

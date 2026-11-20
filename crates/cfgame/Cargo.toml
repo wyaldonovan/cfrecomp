@@ -1,0 +1,11 @@
+[package]
+name = "cfgame"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Clay Fighter: Sculptor's Cut, recompiled from your own ROM"
+
+[dependencies]
+n64rom = { path = "../n64rom" }
+n64rt = { path = "../n64rt" }

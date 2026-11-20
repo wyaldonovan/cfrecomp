@@ -1,6 +1,11 @@
-//! N64 runtime: the memory map and RCP devices the game's code runs against.
+//! N64 runtime: the memory map and RCP devices the game's code runs against,
+//! boot, and the frame loop.
+//!
+//! Every timing decision comes from the CPU's instruction count, never the
+//! host clock: the same ROM and the same inputs give the same RAM.
 
 mod ai;
+mod boot;
 pub mod bus;
 mod dp;
 mod mi;
@@ -10,5 +15,112 @@ mod si;
 mod sp;
 mod vi;
 
+pub use boot::BootError;
 pub use bus::N64Bus;
-pub use n64types::PadState;
+pub use n64types::{PadState, ViSnapshot};
+
+use bus::*;
+use cfinterp::Cpu;
+use n64rom::Rom;
+use sha2::{Digest, Sha256};
+
+/// What one video field produced.
+pub struct FrameOut {
+    pub vi: ViSnapshot,
+    /// Interleaved L/R samples the game queued this frame.
+    pub samples: Vec<i16>,
+    pub sample_rate: u32,
+}
+
+pub struct Machine {
+    pub cpu: Cpu,
+    pub bus: N64Bus,
+    pub frame: u64,
+    pub gfx_tasks: u64,
+    pub audio_tasks: u64,
+    pub other_tasks: u64,
+}
+
+impl Machine {
+    pub fn boot(rom: Rom) -> Result<Machine, BootError> {
+        let mut cpu = Cpu::new();
+        let mut bus = N64Bus::new(Rom::from_bytes(rom.bytes().to_vec()).expect("already a valid ROM"));
+        boot::boot(&rom, &mut cpu, &mut bus)?;
+        Ok(Machine { cpu, bus, frame: 0, gfx_tasks: 0, audio_tasks: 0, other_tasks: 0 })
+    }
+
+    /// Runs exactly one video field: `CYCLES_PER_FIELD` instructions, with
+    /// the VI interrupt at the line the game asked for.
+    pub fn run_frame(&mut self, pads: [PadState; 4]) -> FrameOut {
+        self.bus.pif.pads = pads;
+        let start = self.cpu.cycles;
+        let end = start + CYCLES_PER_FIELD;
+        self.bus.vi.field_start = start;
+        self.bus.vi.field ^= 1;
+        let vi_at = start + self.bus.vi.intr_offset();
+        let mut vi_done = false;
+        while self.cpu.cycles < end {
+            self.cpu.step(&mut self.bus);
+            self.bus.now = self.cpu.cycles;
+            if !vi_done && self.bus.now >= vi_at {
+                vi_done = true;
+                self.bus.raise(MI_INTR_VI);
+            }
+            if self.bus.next_event().is_some_and(|t| t <= self.bus.now) {
+                self.bus.run_events();
+            }
+            if self.bus.sp.start_requested {
+                self.bus.sp.start_requested = false;
+                self.start_rsp_task();
+            }
+        }
+        self.frame += 1;
+        let r = &self.bus.vi.regs;
+        FrameOut {
+            vi: ViSnapshot {
+                origin: r[1] & 0x00FF_FFFF,
+                width: r[2] & 0xFFF,
+                format: (r[0] & 3) as u8,
+                x_scale: r[12] & 0xFFF,
+                y_scale: r[13] & 0xFFF,
+                h_start: r[9],
+                v_start: r[10],
+            },
+            samples: self.bus.ai.take_samples(),
+            sample_rate: self.bus.ai.sample_rate(),
+        }
+    }
+
+    /// The game started the RSP. For now the task completes at once.
+    fn start_rsp_task(&mut self) {
+        let kind = u32::from_be_bytes(self.bus.dmem[0xFC0..0xFC4].try_into().unwrap());
+        if std::env::var_os("CF_LOG_SP").is_some() {
+            let w = |i: usize| u32::from_be_bytes(self.bus.dmem[0xFC0 + i * 4..0xFC4 + i * 4].try_into().unwrap());
+            eprintln!(
+                "sp: task kind {kind} flags {:08X} ucode {:08X} data {:08X}+{:X} at cycle {} frame {}",
+                w(1), w(4), w(14), w(15), self.cpu.cycles, self.frame
+            );
+        }
+        match kind {
+            1 => self.gfx_tasks += 1,
+            2 => self.audio_tasks += 1,
+            _ => self.other_tasks += 1,
+        }
+        self.bus.schedule(200, Event::SpDone);
+        if kind == 1 {
+            self.bus.schedule(400, Event::DpDone);
+        }
+    }
+
+    /// SHA-256 of the game's RAM and CPU registers.
+    pub fn ram_hash(&self) -> [u8; 32] {
+        let mut h = Sha256::new();
+        h.update(&self.bus.rdram[..RDRAM_SIZE]);
+        for r in self.cpu.gpr {
+            h.update(r.to_le_bytes());
+        }
+        h.update(self.cpu.pc().to_le_bytes());
+        h.update(self.cpu.cycles.to_le_bytes());
+        h.finalize().into()
+    }
+}

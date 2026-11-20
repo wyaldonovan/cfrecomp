@@ -8,6 +8,21 @@ pub struct PadState {
     pub y: i8,
 }
 
+/// What the Video Interface shows this frame.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ViSnapshot {
+    /// RDRAM address of the framebuffer shown.
+    pub origin: u32,
+    /// Framebuffer width in pixels.
+    pub width: u32,
+    /// 0 blank, 2 RGBA5551, 3 RGBA8888.
+    pub format: u8,
+    pub x_scale: u32,
+    pub y_scale: u32,
+    pub h_start: u32,
+    pub v_start: u32,
+}
+
 pub mod buttons {
     pub const A: u16 = 0x8000;
     pub const B: u16 = 0x4000;
