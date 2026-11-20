@@ -2,10 +2,13 @@
 //!
 //! Headless: `cfgame --rom <path> --headless --frames <n> [--shot <png>]
 //! [--shot-every <k>] [--wav <path>] [--press <from>-<to>:<hexbits>]...`
+//!
+//! Engines: the recompiler by default; `--interpret` runs the reference
+//! interpreter, `--verify` checks every recompiled block against it.
 
 use cfgame::{png, wav, window};
 use n64rom::Rom;
-use n64rt::{Machine, PadState};
+use n64rt::{Executor, Interp, Machine, PadState};
 use std::collections::HashSet;
 use std::process::ExitCode;
 
@@ -19,6 +22,14 @@ struct Args {
     /// (first frame, last frame, buttons) held on controller 1.
     presses: Vec<(u64, u64, u16)>,
     scale: u32,
+    engine: Engine,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Engine {
+    Recompiled,
+    Interpreter,
+    Verify,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -31,6 +42,7 @@ fn parse_args() -> Result<Args, String> {
         wav: None,
         presses: Vec::new(),
         scale: 2,
+        engine: Engine::Recompiled,
     };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
@@ -38,6 +50,8 @@ fn parse_args() -> Result<Args, String> {
         match arg.as_str() {
             "--rom" => a.rom = val()?,
             "--headless" => a.headless = true,
+            "--interpret" => a.engine = Engine::Interpreter,
+            "--verify" => a.engine = Engine::Verify,
             "--frames" => a.frames = val()?.parse().map_err(|e| format!("--frames: {e}"))?,
             "--shot" => a.shot = Some(val()?),
             "--shot-every" => a.shot_every = Some(val()?.parse().map_err(|e| format!("--shot-every: {e}"))?),
@@ -100,8 +114,19 @@ fn main() -> ExitCode {
             return ExitCode::from(1);
         }
     };
+    let compile_started = std::time::Instant::now();
+    let mut exec: Box<dyn Executor> = match args.engine {
+        Engine::Recompiled => {
+            let mut jit = cfjit::Jit::chained();
+            jit.precompile(&mut m.bus, m.entry);
+            Box::new(jit)
+        }
+        Engine::Interpreter => Box::new(Interp),
+        Engine::Verify => Box::new(cfjit::Verify::new()),
+    };
+    let compile_secs = compile_started.elapsed().as_secs_f64();
     if !args.headless {
-        return match window::run(m, window::Options { scale: args.scale }) {
+        return match window::run(m, exec, window::Options { scale: args.scale }) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
                 eprintln!("cfgame: {e}");
@@ -139,7 +164,7 @@ fn main() -> ExitCode {
     let mut audio_rate = 0u32;
     let (mut tris, mut texrects, mut fills, mut cimgs, mut synced) = (0usize, 0usize, 0usize, 0usize, 0usize);
     for f in 0..args.frames {
-        let out = m.run_frame(pads_for(&args, f));
+        let out = m.run_frame_with(pads_for(&args, f), exec.as_mut());
         for l in &out.draws {
             synced += l.full_sync as usize;
             for c in &l.cmds {
@@ -180,6 +205,7 @@ fn main() -> ExitCode {
         }
     }
     let secs = started.elapsed().as_secs_f64();
+    println!("engine         {:?} (start-up compile {compile_secs:.2} s)", args.engine);
     println!("frames         {}", m.frame);
     println!("instructions   {}", m.cpu.cycles);
     println!("speed          {:.1} frames/s ({:.1} M instructions/s)", m.frame as f64 / secs, m.cpu.cycles as f64 / secs / 1e6);

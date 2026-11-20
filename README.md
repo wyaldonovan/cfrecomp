@@ -11,9 +11,12 @@ sound. You need your own `.z64`, `.v64` or `.n64` dump of the USA release
 
 ## Status
 
-Milestone 1: the game runs under our reference interpreter and reaches its
-title screen with picture and sound. It runs below full speed (about 30 fps);
-full speed comes with the recompiler in milestone 2.
+Milestone 2: when the game starts, its code is translated to native x86-64
+with Cranelift (about 2 seconds, no compiler needed) and runs at full speed:
+about 130 frames per second headless, so a 60 Hz window has plenty of room.
+The recompiled game matches the reference interpreter state for state, frame
+for frame; a verify mode checks every recompiled block against it while the
+game runs.
 
 ## Build
 
@@ -30,7 +33,10 @@ target\release\cfgame --rom "path\to\Clay Fighter - Sculptor's Cut (USA).z64"
 ```
 
 Options: `--scale <n>` sets the internal resolution (default 2, that is
-640x480; 3 is 960x720, 4 is 1280x960).
+640x480; 3 is 960x720, 4 is 1280x960). `--interpret` runs the reference
+interpreter instead of the recompiled code (about 30 fps); `--verify` checks
+every recompiled block against the interpreter as the game runs (slow; for
+finding recompiler bugs).
 
 Keyboard (controller 1): arrows or W A S D move, K = A, J = B, Space = Z,
 Enter = Start, Q / E = L / R, U I O L = C left / up / right / down,
@@ -57,5 +63,10 @@ cargo test --release -p n64rt -p cfgame -- --ignored
 ```
 
 The `--ignored` tests run your ROM: boot, determinism (two runs give the same
-RAM), exact idle-loop skipping, and the milestone check (title screen with
-picture and sound). They fail without `CF_ROM`.
+state), exact idle-loop skipping, the recompiled and interpreted engines
+agreeing after every frame (through the menus), verify mode, start-up
+discovery, speed, and the milestone checks. They fail without `CF_ROM`:
+
+```
+cargo test --release -p n64rt -p cfjit -p cfgame -- --ignored --test-threads 1
+```

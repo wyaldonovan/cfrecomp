@@ -3,7 +3,7 @@
 
 use crate::audio::AudioOut;
 use crate::input::{pads_from, present_from, GamepadState, Key, KeyState};
-use n64rt::Machine;
+use n64rt::{Executor, Machine};
 use n64types::buttons;
 use render::Renderer;
 use std::sync::Arc;
@@ -105,6 +105,7 @@ struct Gpu {
 
 struct App {
     machine: Machine,
+    exec: Box<dyn Executor>,
     scale: u32,
     window: Option<Arc<Window>>,
     gpu: Option<Gpu>,
@@ -159,7 +160,7 @@ impl App {
     fn frame(&mut self) {
         let pads = self.gamepads();
         self.machine.bus.pif.present = present_from(&pads);
-        let out = self.machine.run_frame(pads_from(&self.keys, &pads));
+        let out = self.machine.run_frame_with(pads_from(&self.keys, &pads), self.exec.as_mut());
         self.audio.push(&out.samples, out.sample_rate);
         let Some(gpu) = self.gpu.as_mut() else { return };
         let (w, h) = (gpu.config.width, gpu.config.height);
@@ -256,10 +257,11 @@ impl ApplicationHandler for App {
 }
 
 /// Runs the game in a window until it is closed.
-pub fn run(machine: Machine, opts: Options) -> Result<(), String> {
+pub fn run(machine: Machine, exec: Box<dyn Executor>, opts: Options) -> Result<(), String> {
     let el = EventLoop::new().map_err(|e| e.to_string())?;
     let mut app = App {
         machine,
+        exec,
         scale: opts.scale,
         window: None,
         gpu: None,
