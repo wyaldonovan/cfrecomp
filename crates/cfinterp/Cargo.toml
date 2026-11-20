@@ -1,0 +1,10 @@
+[package]
+name = "cfinterp"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Reference interpreter of the VR4300: the oracle the recompiled code is checked against"
+
+[dependencies]
+vr4300 = { path = "../vr4300" }
