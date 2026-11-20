@@ -22,7 +22,14 @@ pub unsafe extern "C" fn helper_exec(ctx: *mut JitCtx, pc: u64, word: u32, in_de
     let ctx = unsafe { &mut *ctx };
     let (cpu, bus) = unsafe { ctx.parts() };
     bus.io_sync(cpu.cycles);
+    bus.io_touched = false;
     let out = cpu.exec_one(bus, pc, word, in_delay != 0);
+    // Anything that can change what the frame loop does between blocks
+    // (interrupt state, event times) ends a chain of blocks.
+    let cop0_write = word >> 26 == 0x10 && ((word >> 21) & 0x1F == 4 || (word >> 21) & 0x1F == 5 || (word >> 21) & 0x10 != 0);
+    if bus.io_touched || cop0_write || out == ExecOutcome::Exception {
+        ctx.stop = 1;
+    }
     // Code changed: the rest of this block may be stale. A delay slot is the
     // block's last instruction, so only other instructions need the hand-over.
     if !bus.dirty_lines.is_empty() && in_delay == 0 && out == ExecOutcome::Next {
@@ -49,6 +56,21 @@ pub unsafe extern "C" fn helper_journal(ctx: *mut JitCtx, pa: u64, size: u32) {
     let ctx = unsafe { &mut *ctx };
     let (_, bus) = unsafe { ctx.parts() };
     bus.journal_write(pa as usize, size as usize);
+}
+
+/// After a native write of Status: if that made an interrupt due, the frame
+/// loop must see the next boundary.
+///
+/// # Safety
+/// `ctx` is the live context of the running block.
+pub unsafe extern "C" fn helper_status_written(ctx: *mut JitCtx) {
+    let ctx = unsafe { &mut *ctx };
+    let (cpu, bus) = unsafe { ctx.parts() };
+    let st = cpu.cop0.status;
+    let ip2 = if cfinterp::Bus::interrupt_pending(bus) { 1 << 10 } else { 0 };
+    if st & 1 != 0 && st & 6 == 0 && (cpu.cop0.cause | ip2) & st & 0xFF00 != 0 {
+        ctx.stop = 1;
+    }
 }
 
 /// Settles `n` natively run instructions' time and records the position in

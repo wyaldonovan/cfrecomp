@@ -167,3 +167,58 @@ fn mixed_native_and_helper_instructions_keep_exact_time() {
     let mut jit = cfjit::Jit::new();
     same_in_both_with(&mut jit, &prog, &[0; 32], 2, "count read mid-block");
 }
+
+#[test]
+fn cop0_status_and_epc_moves_match_the_interpreter() {
+    let mut r = Rng(0xC0F0_0000_5747_5500);
+    let mut jit = cfjit::Jit::new();
+    for case in 0..500 {
+        let rt = 1 + (r.next() % 31) as u32;
+        let word = match case % 3 {
+            0 => 0x4000_6000 | (rt << 16), // mfc0 rt, Status
+            1 => 0x4000_7000 | (rt << 16), // mfc0 rt, EPC
+            _ => 0x4080_6000 | (rt << 16), // mtc0 rt, Status
+        };
+        assert!(cfjit::emits_natively(word), "{word:08X}");
+        let mut prog = vec![word, 0x2508_0001];
+        prog.extend(std::iter::repeat_n(0, 70));
+        let mut regs = r.regs();
+        regs[rt as usize] &= !0x7; // keep EXL/ERL/IE clear: no interrupt mid-test
+        same_in_both_with(&mut jit, &prog, &regs, 2, &format!("cop0 case {case}"));
+    }
+}
+
+#[test]
+fn multiply_and_divide_match_the_interpreter() {
+    let mut r = Rng(0xD1F1_DE00_0000_0001);
+    let mut jit = cfjit::Jit::new();
+    for (name, funct) in [("mult", 0x18u32), ("multu", 0x19), ("div", 0x1A), ("divu", 0x1B)] {
+        for case in 0..600 {
+            let (rs, rt) = (1 + (r.next() % 31) as u32, 1 + (r.next() % 31) as u32);
+            let word = (rs << 21) | (rt << 16) | funct;
+            assert!(cfjit::emits_natively(word), "{name} is not emitted natively");
+            // mflo/mfhi after, so the results land in registers too.
+            let mut prog = vec![word, 0x0000_4012, 0x0000_4810];
+            prog.extend(std::iter::repeat_n(0, 70));
+            let mut regs = r.regs();
+            match case % 6 {
+                0 => regs[rt as usize] = 0,                                         // divide by zero
+                1 => {
+                    regs[rs as usize] = 0xFFFF_FFFF_8000_0000;                      // MIN / -1
+                    regs[rt as usize] = u64::MAX;
+                }
+                _ => {}
+            }
+            same_in_both_with(&mut jit, &prog, &regs, 2, &format!("{name} case {case}"));
+        }
+    }
+}
+
+#[test]
+fn cache_is_a_native_no_op() {
+    let word = 0xBE08_0010; // cache 8, 16(s0)
+    assert!(cfjit::emits_natively(word));
+    let mut prog = vec![word, 0x2508_0001];
+    prog.extend(std::iter::repeat_n(0, 70));
+    same_in_both(&prog, &Rng(7).regs(), 2, "cache");
+}

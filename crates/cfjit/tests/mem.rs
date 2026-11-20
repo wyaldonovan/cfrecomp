@@ -58,7 +58,7 @@ fn loads_and_stores_match_the_interpreter() {
             }
             for k in 0..2 {
                 run_interp(&mut ci, &mut bi);
-                jit.run_block(&mut cj, &mut bj);
+                jit.run_block(&mut cj, &mut bj, u64::MAX).insns;
                 let what = format!("{name} case {case} block {k} base {:016X} off {off}", regs[16]);
                 assert_eq!(ci.state_bytes(), cj.state_bytes(), "{what}: cpu");
                 assert_eq!(bi.state_bytes(), bj.state_bytes(), "{what}: devices");
@@ -89,7 +89,7 @@ fn dma_over_compiled_code_recompiles_it() {
     let prog = [0x2508_0001, 0, 0];
     let (mut cpu, mut bus) = machine(&prog, &[0; 32]);
     let mut jit = cfjit::Jit::new();
-    jit.run_block(&mut cpu, &mut bus);
+    jit.run_block(&mut cpu, &mut bus, u64::MAX).insns;
     assert_eq!(cpu.gpr[8], 1);
     // The cartridge (zeros at 0x1000 in the test ROM) copies over the code:
     // the first instruction becomes a nop.
@@ -97,7 +97,7 @@ fn dma_over_compiled_code_recompiles_it() {
     bus.write32(n64rt::bus::PI_CART_ADDR, 0x1000_1000);
     bus.write32(n64rt::bus::PI_WR_LEN, 7);
     cpu.set_pc(PROG as i32 as i64 as u64);
-    jit.run_block(&mut cpu, &mut bus);
+    jit.run_block(&mut cpu, &mut bus, u64::MAX).insns;
     assert_eq!(cpu.gpr[8], 1, "the new code (a nop) ran, not the old addiu");
 }
 
@@ -111,7 +111,7 @@ fn data_writes_near_code_do_not_recompile_it() {
     let (mut cpu, mut bus) = machine(&prog, &regs);
     let mut jit = cfjit::Jit::new();
     for _ in 0..4 {
-        jit.run_block(&mut cpu, &mut bus);
+        jit.run_block(&mut cpu, &mut bus, u64::MAX).insns;
     }
     assert_eq!(jit.compiled_blocks(), 1, "one block, compiled once");
     assert_eq!(cpu.gpr[8], 4);

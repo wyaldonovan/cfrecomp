@@ -9,7 +9,7 @@
 
 use crate::{block_shape, code_pa, Jit};
 use cfinterp::{Cpu, BLOCK_MAX};
-use n64rt::{Executor, Interp, N64Bus};
+use n64rt::{Executor, Interp, N64Bus, Ran};
 use std::collections::BTreeMap;
 
 pub struct Verify {
@@ -60,21 +60,23 @@ fn first_diff(a: &[u8], b: &[u8]) -> String {
 }
 
 impl Executor for Verify {
-    fn run_block(&mut self, cpu: &mut Cpu, bus: &mut N64Bus) -> u64 {
+    fn run_block(&mut self, cpu: &mut Cpu, bus: &mut N64Bus, limit: u64) -> Ran {
         let pc = cpu.pc();
+        let top = pc as u32;
         let event_soon = bus.next_event().is_some_and(|t| t <= cpu.cycles + BLOCK_MAX as u64 + 2);
         if code_pa(pc).is_none() || event_soon || !bus.dirty_lines.is_empty() {
             self.unverifiable += 1;
-            return Interp.run_block(cpu, bus);
+            return Interp.run_block(cpu, bus, limit);
         }
         let snap = cpu.clone();
         bus.io_touched = false;
         bus.journal = Some(Vec::new());
-        let n_i = Interp.run_block(cpu, bus);
+        let ran = Interp.run_block(cpu, bus, limit);
+        let n_i = ran.insns;
         let jour_i = bus.journal.take().unwrap_or_default();
         if bus.io_touched || !bus.dirty_lines.is_empty() {
             self.unverifiable += 1;
-            return n_i;
+            return ran;
         }
         let cpu_i = cpu.clone();
         let mut final_i: BTreeMap<u32, u8> = BTreeMap::new();
@@ -87,7 +89,7 @@ impl Executor for Verify {
         *cpu = snap;
 
         bus.journal = Some(Vec::new());
-        let n_n = self.jit.run_block(cpu, bus);
+        let n_n = self.jit.run_block(cpu, bus, limit).insns;
         let jour_n = bus.journal.take().unwrap_or_default();
         let mut problem = None;
         if n_i != n_n {
@@ -125,6 +127,6 @@ impl Executor for Verify {
                 *cpu = cpu_i;
             }
         }
-        n_i
+        Ran { insns: n_i, last_top: top, last_insns: n_i as u32 }
     }
 }

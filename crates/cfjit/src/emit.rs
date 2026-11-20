@@ -8,8 +8,9 @@
 
 use crate::ctx::JitCtx;
 use crate::helpers;
-use cfinterp::Cpu;
-use cranelift_codegen::ir::condcodes::IntCC;
+use cfinterp::{Cop0, Cpu, Fpu};
+use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
+use cranelift_codegen::ir::immediates::{Ieee32, Ieee64};
 use cranelift_codegen::ir::{types, AbiParam, Block, InstBuilder, MemFlags, SigRef, Signature, Type, Value};
 use cranelift_codegen::settings::{self, Configurable};
 use cranelift_codegen::Context;
@@ -59,7 +60,38 @@ pub fn block_shape(pc: u64, fetch: impl Fn(u64) -> Option<u32>) -> Vec<Insn> {
 /// Whether an instruction is emitted as native code (else: a helper call).
 pub fn emits_natively(word: u32) -> bool {
     let op = decode(word);
-    is_native_alu(&op) || is_native_branch(&op) || mem_op(&op).is_some()
+    is_native_alu(&op) || is_native_branch(&op) || mem_op(&op).is_some() || is_native_cop0(&op) || is_native_fpu(&op)
+}
+
+/// COP1 work done natively (behind a guard: COP1 usable, FR=1, no FP
+/// exception enabled; otherwise the interpreter runs it).
+fn is_native_fpu(op: &Op) -> bool {
+    use vr4300::{FpFmt, FpOp};
+    match op {
+        Op::Mfc1 { .. } | Op::Mtc1 { .. } | Op::Lwc1 { .. } | Op::Swc1 { .. } | Op::Ldc1 { .. } | Op::Sdc1 { .. } => true,
+        Op::Fpu { fmt: FpFmt::S | FpFmt::D, op, .. } => matches!(
+            op,
+            FpOp::Add | FpOp::Sub | FpOp::Mul | FpOp::Div | FpOp::Abs | FpOp::Mov | FpOp::Neg | FpOp::C(_)
+        ),
+        _ => false,
+    }
+}
+
+const fn fgr_off(n: u8) -> i32 {
+    (offset_of!(Cpu, fpu) + offset_of!(Fpu, fgr) + 8 * n as usize) as i32
+}
+
+const FCR31_OFF: i32 = (offset_of!(Cpu, fpu) + offset_of!(Fpu, fcr31)) as i32;
+
+/// COP0 moves done natively: reading Status or EPC (no time or interrupt
+/// line involved), and writing Status.
+fn is_native_cop0(op: &Op) -> bool {
+    // CACHE does nothing here (no caches are emulated): a native no-op.
+    matches!(op, Op::Mfc0 { rd: 12 | 14, .. } | Op::Mtc0 { rd: 12, .. } | Op::Cache { .. })
+}
+
+const fn cop0_off(field: usize) -> i32 {
+    (offset_of!(Cpu, cop0) + field) as i32
 }
 
 /// A load or store the emitter does natively: (bytes, is_store, signed, rs,
@@ -90,7 +122,7 @@ fn is_native_alu(op: &Op) -> bool {
             | Mtlo { .. } | Dsllv { .. } | Dsrlv { .. } | Dsrav { .. } | Addu { .. } | Subu { .. } | And { .. } | Or { .. }
             | Xor { .. } | Nor { .. } | Slt { .. } | Sltu { .. } | Daddu { .. } | Dsubu { .. } | Dsll { .. } | Dsrl { .. }
             | Dsra { .. } | Dsll32 { .. } | Dsrl32 { .. } | Dsra32 { .. } | Addiu { .. } | Slti { .. } | Sltiu { .. } | Andi { .. }
-            | Ori { .. } | Xori { .. } | Lui { .. } | Daddiu { .. }
+            | Ori { .. } | Xori { .. } | Lui { .. } | Daddiu { .. } | Mult { .. } | Multu { .. } | Div { .. } | Divu { .. }
     )
 }
 
@@ -243,7 +275,275 @@ impl Emit<'_> {
             self.mem(insn, pos, in_delay, m);
             return;
         }
+        if is_native_cop0(&op) {
+            self.cop0(op);
+            self.bump();
+            return;
+        }
+        if is_native_fpu(&op) {
+            self.fpu(insn, pos, in_delay, op);
+            return;
+        }
         self.slow(insn, pos, in_delay);
+    }
+
+    /// The address checks of a native load/store: (ok, host address).
+    fn ram_addr(&mut self, rs: u8, imm: i16, size: u8) -> (Value, Value) {
+        let base = self.rd(rs);
+        let addr = self.b.ins().iadd_imm(base, imm as i64);
+        let v = self.low32(addr);
+        let seg = self.b.ins().ushr_imm(v, 30);
+        let ok = self.b.ins().icmp_imm(IntCC::Equal, seg, 2);
+        let pa = self.b.ins().band_imm(v, 0x1FFF_FFFF);
+        let in_ram = self.b.ins().icmp_imm(IntCC::UnsignedLessThan, pa, n64rt::bus::RDRAM_SIZE as i64);
+        let ok = self.b.ins().band(ok, in_ram);
+        let mis = self.b.ins().band_imm(v, size as i64 - 1);
+        let aligned = self.b.ins().icmp_imm(IntCC::Equal, mis, 0);
+        let ok = self.b.ins().band(ok, aligned);
+        let pa64 = self.b.ins().uextend(self.ptr, pa);
+        let host = self.b.ins().iadd(self.rdram, pa64);
+        (ok, host)
+    }
+
+    /// Floating point natively when COP1 is usable, FR=1 and (for anything
+    /// that sets cause bits) no FP exception is enabled; the interpreter
+    /// otherwise. Results match `fpu.rs`: canonical NaNs, cause and flag bits.
+    fn fpu(&mut self, insn: Insn, pos: u32, in_delay: bool, op: Op) {
+        use vr4300::{FpFmt, FpOp};
+        let f = MemFlags::trusted();
+        let st = self.b.ins().load(types::I32, f, self.cpu, cop0_off(offset_of!(Cop0, status)));
+        let need = (1i64 << 29) | (1 << 26);
+        let mode = self.b.ins().band_imm(st, need);
+        let mut ok = self.b.ins().icmp_imm(IntCC::Equal, mode, need);
+        let arith = matches!(op, Op::Fpu { op: o, .. } if o != FpOp::Mov);
+        if arith {
+            let fcr = self.b.ins().load(types::I32, f, self.cpu, FCR31_OFF);
+            let en = self.b.ins().band_imm(fcr, 0x1F << 7);
+            let none = self.b.ins().icmp_imm(IntCC::Equal, en, 0);
+            ok = self.b.ins().band(ok, none);
+        }
+        let mut host = None;
+        match op {
+            Op::Lwc1 { rs, imm, .. } | Op::Swc1 { rs, imm, .. } | Op::Ldc1 { rs, imm, .. } | Op::Sdc1 { rs, imm, .. } => {
+                let size = if matches!(op, Op::Lwc1 { .. } | Op::Swc1 { .. }) { 4 } else { 8 };
+                let (aok, h) = self.ram_addr(rs, imm, size);
+                ok = self.b.ins().band(ok, aok);
+                if matches!(op, Op::Swc1 { .. } | Op::Sdc1 { .. }) {
+                    // Not into recompiled code (the slow path handles that).
+                    let rel = self.b.ins().isub(h, self.rdram);
+                    let in_table = self.b.ins().band_imm(rel, 0x7F_FFFF);
+                    let line = self.b.ins().ushr_imm(in_table, n64rt::bus::CODE_LINE_BITS as i64);
+                    let at = self.b.ins().iadd(self.code_lines, line);
+                    let flag = self.b.ins().uload8(types::I32, f, at, 0);
+                    let clean = self.b.ins().icmp_imm(IntCC::Equal, flag, 0);
+                    ok = self.b.ins().band(ok, clean);
+                }
+                host = Some(h);
+            }
+            _ => {}
+        }
+        let fast = self.b.create_block();
+        let slow = self.b.create_block();
+        let join = self.b.create_block();
+        self.b.ins().brif(ok, fast, &[], slow, &[]);
+        self.b.switch_to_block(fast);
+        match op {
+            Op::Mfc1 { rt, fs } => {
+                let v = self.b.ins().load(types::I32, f, self.cpu, fgr_off(fs));
+                let v = self.sext32(v);
+                self.wr(rt, v);
+            }
+            Op::Mtc1 { rt, fs } => {
+                let v = self.rd(rt);
+                let v = self.low32(v);
+                self.b.ins().store(f, v, self.cpu, fgr_off(fs));
+            }
+            Op::Lwc1 { ft, .. } => {
+                let w = self.b.ins().load(types::I32, f, host.unwrap(), 0);
+                let w = self.b.ins().bswap(w);
+                self.b.ins().store(f, w, self.cpu, fgr_off(ft));
+            }
+            Op::Ldc1 { ft, .. } => {
+                let d = self.b.ins().load(types::I64, f, host.unwrap(), 0);
+                let d = self.b.ins().bswap(d);
+                self.b.ins().store(f, d, self.cpu, fgr_off(ft));
+            }
+            Op::Swc1 { ft, .. } | Op::Sdc1 { ft, .. } => {
+                if self.journal {
+                    let h = host.unwrap();
+                    let rel = self.b.ins().isub(h, self.rdram);
+                    let size = if matches!(op, Op::Swc1 { .. }) { 4 } else { 8 };
+                    let sz = self.b.ins().iconst(types::I32, size);
+                    let ctx = self.ctxv;
+                    let sig = self.journal_sig();
+                    self.call(sig, helpers::helper_journal as usize, &[ctx, rel, sz]);
+                }
+                let ty = if matches!(op, Op::Swc1 { .. }) { types::I32 } else { types::I64 };
+                let v = self.b.ins().load(ty, f, self.cpu, fgr_off(ft));
+                let v = self.b.ins().bswap(v);
+                self.b.ins().store(f, v, host.unwrap(), 0);
+            }
+            Op::Fpu { fmt, op: fop, ft, fs, fd } => {
+                let double = fmt == FpFmt::D;
+                self.fpu_op(double, fop, ft, fs, fd);
+            }
+            _ => unreachable!("not a native FPU op: {op:?}"),
+        }
+        self.bump();
+        self.b.ins().jump(join, &[]);
+        self.b.switch_to_block(slow);
+        self.slow(insn, pos, in_delay);
+        self.b.ins().jump(join, &[]);
+        self.b.switch_to_block(join);
+    }
+
+    fn fpu_op(&mut self, double: bool, fop: vr4300::FpOp, ft: u8, fs: u8, fd: u8) {
+        use vr4300::FpOp;
+        let f = MemFlags::trusted();
+        let (ity, fty) = if double { (types::I64, types::F64) } else { (types::I32, types::F32) };
+        if fop == FpOp::Mov {
+            let v = self.b.ins().load(ity, f, self.cpu, fgr_off(fs));
+            self.b.ins().store(f, v, self.cpu, fgr_off(fd));
+            return;
+        }
+        let xi = self.b.ins().load(ity, f, self.cpu, fgr_off(fs));
+        let x = self.b.ins().bitcast(fty, MemFlags::new(), xi);
+        let yi = self.b.ins().load(ity, f, self.cpu, fgr_off(ft));
+        let y = self.b.ins().bitcast(fty, MemFlags::new(), yi);
+        let inf = if double { self.b.ins().f64const(Ieee64::with_bits(f64::INFINITY.to_bits())) } else { self.b.ins().f32const(Ieee32::with_bits(f32::INFINITY.to_bits())) };
+        let zero = if double { self.b.ins().f64const(Ieee64::with_bits(0)) } else { self.b.ins().f32const(Ieee32::with_bits(0)) };
+        let bit = |e: &mut Self, c: Value, k: i64| {
+            let one = e.b.ins().iconst(types::I32, k);
+            let z = e.b.ins().iconst(types::I32, 0);
+            e.b.ins().select(c, one, z)
+        };
+        let isnan = |e: &mut Self, v: Value| e.b.ins().fcmp(FloatCC::Unordered, v, v);
+        let finite = |e: &mut Self, v: Value| {
+            let a = e.b.ins().fabs(v);
+            e.b.ins().fcmp(FloatCC::LessThan, a, inf)
+        };
+        const V: i64 = 1 << 4;
+        const Z: i64 = 1 << 3;
+        const O: i64 = 1 << 2;
+        if let FpOp::C(cond) = fop {
+            let unord = self.b.ins().fcmp(FloatCC::Unordered, x, y);
+            let eq = self.b.ins().fcmp(FloatCC::Equal, x, y);
+            let lt = self.b.ins().fcmp(FloatCC::LessThan, x, y);
+            let fls = self.b.ins().iconst(types::I8, 0);
+            let tru = self.b.ins().iconst(types::I8, 1);
+            let pick = |e: &mut Self, on: bool, c: Value| if on { c } else { e.b.ins().iconst(types::I8, 0) };
+            let a = pick(self, cond & 1 != 0, unord);
+            let b2 = pick(self, cond & 2 != 0, eq);
+            let c2 = pick(self, cond & 4 != 0, lt);
+            let r = self.b.ins().bor(a, b2);
+            let r = self.b.ins().bor(r, c2);
+            let _ = (fls, tru);
+            let vbits = if cond & 8 != 0 { bit(self, unord, V) } else { self.b.ins().iconst(types::I32, 0) };
+            let fcr = self.b.ins().load(types::I32, f, self.cpu, FCR31_OFF);
+            let fcr = self.b.ins().band_imm(fcr, !(0x3Fi64 << 12) & 0xFFFF_FFFF);
+            let cause = self.b.ins().ishl_imm(vbits, 12);
+            let flags = self.b.ins().ishl_imm(vbits, 2);
+            let fcr = self.b.ins().bor(fcr, cause);
+            let fcr = self.b.ins().bor(fcr, flags);
+            let set = self.b.ins().bor_imm(fcr, 1 << 23);
+            let clr = self.b.ins().band_imm(fcr, !(1i64 << 23) & 0xFFFF_FFFF);
+            let fcr = self.b.ins().select(r, set, clr);
+            self.b.ins().store(f, fcr, self.cpu, FCR31_OFF);
+            return;
+        }
+        let (o, bits) = match fop {
+            FpOp::Abs => (self.b.ins().fabs(x), self.b.ins().iconst(types::I32, 0)),
+            FpOp::Neg => (self.b.ins().fneg(x), self.b.ins().iconst(types::I32, 0)),
+            _ => {
+                let o = match fop {
+                    FpOp::Add => self.b.ins().fadd(x, y),
+                    FpOp::Sub => self.b.ins().fsub(x, y),
+                    FpOp::Mul => self.b.ins().fmul(x, y),
+                    _ => self.b.ins().fdiv(x, y),
+                };
+                // V: a NaN out of non-NaN inputs. O: an infinity out of finite ones.
+                let on = isnan(self, o);
+                let xn = isnan(self, x);
+                let yn = isnan(self, y);
+                let any_in = self.b.ins().bor(xn, yn);
+                let none_in = self.b.ins().bnot(any_in);
+                let vb = self.b.ins().band(on, none_in);
+                let fo = finite(self, o);
+                let not_fin_o = self.b.ins().bnot(fo);
+                let not_nan_o = self.b.ins().bnot(on);
+                let o_inf = self.b.ins().band(not_fin_o, not_nan_o);
+                let fx = finite(self, x);
+                let fy = finite(self, y);
+                let both = self.b.ins().band(fx, fy);
+                let ob = self.b.ins().band(o_inf, both);
+                let v = bit(self, vb, V);
+                let ov = bit(self, ob, O);
+                let mut bits = self.b.ins().bor(v, ov);
+                if fop == FpOp::Div {
+                    // Z (and not O): a finite non-zero divided by zero.
+                    let yz = self.b.ins().fcmp(FloatCC::Equal, y, zero);
+                    let xz = self.b.ins().fcmp(FloatCC::Equal, x, zero);
+                    let xnz = self.b.ins().bnot(xz);
+                    let num = self.b.ins().band(fx, xnz);
+                    let zdiv = self.b.ins().band(yz, num);
+                    let without_o = self.b.ins().band_imm(bits, !O & 0xFFFF_FFFF);
+                    let with_z = self.b.ins().bor_imm(without_o, Z);
+                    bits = self.b.ins().select(zdiv, with_z, bits);
+                }
+                (o, bits)
+            }
+        };
+        // Canonical NaN, as the interpreter writes it.
+        let on = isnan(self, o);
+        let oi = self.b.ins().bitcast(ity, MemFlags::new(), o);
+        let canon = if double { self.b.ins().iconst(types::I64, cfinterp::NAN_D as i64) } else { self.b.ins().iconst(types::I32, cfinterp::NAN_S as i32 as i64) };
+        let out = self.b.ins().select(on, canon, oi);
+        self.b.ins().store(f, out, self.cpu, fgr_off(fd));
+        let fcr = self.b.ins().load(types::I32, f, self.cpu, FCR31_OFF);
+        let fcr = self.b.ins().band_imm(fcr, !(0x3Fi64 << 12) & 0xFFFF_FFFF);
+        let cause = self.b.ins().ishl_imm(bits, 12);
+        let flags = self.b.ins().ishl_imm(bits, 2);
+        let fcr = self.b.ins().bor(fcr, cause);
+        let fcr = self.b.ins().bor(fcr, flags);
+        self.b.ins().store(f, fcr, self.cpu, FCR31_OFF);
+    }
+
+    /// As `Cpu::exec` does: MFC0 sign-extends the low word of the register;
+    /// MTC0 Status stores the low word and sets the write latch.
+    fn cop0(&mut self, op: Op) {
+        let f = MemFlags::trusted();
+        match op {
+            Op::Mfc0 { rt, rd: 12 } => {
+                let v = self.b.ins().load(types::I32, f, self.cpu, cop0_off(offset_of!(Cop0, status)));
+                let v = self.sext32(v);
+                self.wr(rt, v);
+            }
+            Op::Mfc0 { rt, rd: 14 } => {
+                let v = self.b.ins().load(types::I64, f, self.cpu, cop0_off(offset_of!(Cop0, epc)));
+                let v = self.low32(v);
+                let v = self.sext32(v);
+                self.wr(rt, v);
+            }
+            Op::Mtc0 { rt, rd: 12 } => {
+                let v = self.rd(rt);
+                let w = self.low32(v);
+                let latch = self.sext32(w);
+                self.b.ins().store(f, latch, self.cpu, cop0_off(offset_of!(Cop0, latch)));
+                self.b.ins().store(f, w, self.cpu, cop0_off(offset_of!(Cop0, status)));
+                let ctx = self.ctxv;
+                let sig = self.one_sig();
+                self.call(sig, helpers::helper_status_written as usize, &[ctx]);
+            }
+            Op::Cache { .. } => {}
+            _ => unreachable!("not a native COP0 move: {op:?}"),
+        }
+    }
+
+    fn one_sig(&mut self) -> SigRef {
+        let cc = self.b.func.signature.call_conv;
+        let mut s = Signature::new(cc);
+        s.params.push(AbiParam::new(self.ptr));
+        self.b.import_signature(s)
     }
 
     /// Through the interpreter: settle time, run it, leave on anything but
@@ -513,6 +813,71 @@ impl Emit<'_> {
             Lui { rt, imm } => {
                 let v = self.c64(((imm as u16 as u32) << 16) as i32 as i64 as u64);
                 self.wr(rt, v);
+            }
+            Mult { rs, rt } | Multu { rs, rt } => {
+                let a = self.rd(rs);
+                let a = self.low32(a);
+                let c = self.rd(rt);
+                let c = self.low32(c);
+                let (a, c) = if matches!(op, Mult { .. }) {
+                    (self.b.ins().sextend(types::I64, a), self.b.ins().sextend(types::I64, c))
+                } else {
+                    (self.b.ins().uextend(types::I64, a), self.b.ins().uextend(types::I64, c))
+                };
+                let p = self.b.ins().imul(a, c);
+                let lo = self.low32(p);
+                let lo = self.sext32(lo);
+                let hi = self.b.ins().ushr_imm(p, 32);
+                let hi = self.low32(hi);
+                let hi = self.sext32(hi);
+                self.wr_field(offset_of!(Cpu, lo), lo);
+                self.wr_field(offset_of!(Cpu, hi), hi);
+            }
+            Div { rs, rt } => {
+                // As the VR4300 (and the interpreter): x/0 gives lo = -1 for
+                // x >= 0 else 1, hi = x; MIN/-1 gives lo = MIN, hi = 0.
+                let n = self.rd(rs);
+                let n = self.low32(n);
+                let d = self.rd(rt);
+                let d = self.low32(d);
+                let zero = self.b.ins().icmp_imm(IntCC::Equal, d, 0);
+                let n_min = self.b.ins().icmp_imm(IntCC::Equal, n, i32::MIN as i64);
+                let d_m1 = self.b.ins().icmp_imm(IntCC::Equal, d, -1);
+                let ovf = self.b.ins().band(n_min, d_m1);
+                let special = self.b.ins().bor(zero, ovf);
+                let one = self.b.ins().iconst(types::I32, 1);
+                let safe = self.b.ins().select(special, one, d);
+                let q = self.b.ins().sdiv(n, safe);
+                let r = self.b.ins().srem(n, safe);
+                // Overflow: n / 1 = MIN and n % 1 = 0 already. Zero: patch.
+                let neg = self.b.ins().icmp_imm(IntCC::SignedLessThan, n, 0);
+                let m1 = self.b.ins().iconst(types::I32, -1);
+                let zq = self.b.ins().select(neg, one, m1);
+                let q = self.b.ins().select(zero, zq, q);
+                let r = self.b.ins().select(zero, n, r);
+                let q = self.sext32(q);
+                let r = self.sext32(r);
+                self.wr_field(offset_of!(Cpu, lo), q);
+                self.wr_field(offset_of!(Cpu, hi), r);
+            }
+            Divu { rs, rt } => {
+                // x/0 gives lo = all ones (u64::MAX), hi = x (sign-extended).
+                let n = self.rd(rs);
+                let n = self.low32(n);
+                let d = self.rd(rt);
+                let d = self.low32(d);
+                let zero = self.b.ins().icmp_imm(IntCC::Equal, d, 0);
+                let one = self.b.ins().iconst(types::I32, 1);
+                let safe = self.b.ins().select(zero, one, d);
+                let q = self.b.ins().udiv(n, safe);
+                let r = self.b.ins().urem(n, safe);
+                let q = self.sext32(q);
+                let all = self.b.ins().iconst(types::I64, -1);
+                let q = self.b.ins().select(zero, all, q);
+                let r = self.b.ins().select(zero, n, r);
+                let r = self.sext32(r);
+                self.wr_field(offset_of!(Cpu, lo), q);
+                self.wr_field(offset_of!(Cpu, hi), r);
             }
             _ => unreachable!("not a native ALU op: {op:?}"),
         }

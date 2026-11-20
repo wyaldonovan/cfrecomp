@@ -63,7 +63,7 @@ fn report(a: &Machine, b: &Machine) {
 fn agree(frames: u64, pads: fn(u64) -> [PadState; 4]) {
     let mut a = machine();
     let mut b = machine();
-    let mut jit = cfjit::Jit::new();
+    let mut jit = cfjit::Jit::chained();
     for f in 0..frames {
         a.run_frame(pads(f));
         b.run_frame_with(pads(f), &mut jit);
@@ -98,7 +98,7 @@ fn engines_agree_through_the_menus() {
 #[ignore]
 fn jit_speed_report() {
     let mut m = machine();
-    let mut jit = cfjit::Jit::new();
+    let mut jit = cfjit::Jit::chained();
     let t = std::time::Instant::now();
     for f in 0..1000 {
         m.run_frame_with(script(f), &mut jit);
@@ -149,7 +149,7 @@ fn verify_catches_a_planted_codegen_bug() {
 fn most_code_is_compiled_before_it_runs() {
     let mut m = machine();
     let t = std::time::Instant::now();
-    let mut jit = cfjit::Jit::new();
+    let mut jit = cfjit::Jit::chained();
     jit.precompile(&mut m.bus, m.entry);
     let secs = t.elapsed().as_secs_f64();
     let pre = jit.compiled_blocks();
@@ -166,11 +166,76 @@ fn most_code_is_compiled_before_it_runs() {
 fn late_blocks_still_agree() {
     let mut a = machine();
     let mut b = machine();
-    let mut jit = cfjit::Jit::new();
+    let mut jit = cfjit::Jit::chained();
     jit.precompile(&mut b.bus, b.entry);
     for f in 0..4000 {
         a.run_frame(script(f));
         b.run_frame_with(script(f), &mut jit);
         assert!(a.state_hash() == b.state_hash(), "engines differ after frame {f}");
     }
+}
+
+/// Resident memory of this process, in MB (Windows).
+fn resident_mb() -> f64 {
+    #[repr(C)]
+    #[derive(Default)]
+    struct Counters {
+        cb: u32,
+        page_faults: u32,
+        peak_working_set: usize,
+        working_set: usize,
+        quota_peak_paged: usize,
+        quota_paged: usize,
+        quota_peak_nonpaged: usize,
+        quota_nonpaged: usize,
+        pagefile: usize,
+        peak_pagefile: usize,
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentProcess() -> isize;
+        fn K32GetProcessMemoryInfo(process: isize, counters: *mut Counters, cb: u32) -> i32;
+    }
+    let mut c = Counters { cb: std::mem::size_of::<Counters>() as u32, ..Default::default() };
+    // SAFETY: a plain Win32 call filling a struct of the size we pass.
+    unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) };
+    c.working_set as f64 / (1024.0 * 1024.0)
+}
+
+#[test]
+#[ignore]
+fn jit_runs_at_full_speed_with_headroom() {
+    // Speed: the best of three runs of 1000 frames (the desktop's other work
+    // only ever slows a run down; the best run shows what the engine can do).
+    let mut runs = Vec::new();
+    for _ in 0..3 {
+        let mut m = machine();
+        let mut jit = cfjit::Jit::chained();
+        jit.precompile(&mut m.bus, m.entry);
+        let t = std::time::Instant::now();
+        for f in 0..1000 {
+            m.run_frame_with(script(f), &mut jit);
+        }
+        runs.push(1000.0 / t.elapsed().as_secs_f64());
+    }
+    let best = runs.iter().cloned().fold(0.0, f64::max);
+    // Growth: one long run.
+    let mut m = machine();
+    let mut jit = cfjit::Jit::chained();
+    jit.precompile(&mut m.bus, m.entry);
+    for f in 0..1000 {
+        m.run_frame_with(script(f), &mut jit);
+    }
+    let (blocks_1000, mem_1000) = (jit.compiled_blocks(), resident_mb());
+    for f in 1000..5000 {
+        m.run_frame_with(script(f), &mut jit);
+    }
+    let (blocks_5000, mem_5000) = (jit.compiled_blocks(), resident_mb());
+    println!(
+        "speed: runs {runs:.1?} frames/s, best {best:.1}; blocks {blocks_1000} -> {blocks_5000}; resident {mem_1000:.0} MB -> {mem_5000:.0} MB; invalidated {}",
+        jit.invalidated_blocks
+    );
+    assert!(best >= 120.0, "{best:.1} frames/s");
+    assert!(blocks_5000 as f64 <= blocks_1000 as f64 * 1.05, "blocks keep growing");
+    assert!(mem_5000 <= mem_1000 * 1.05 + 16.0, "memory keeps growing");
 }

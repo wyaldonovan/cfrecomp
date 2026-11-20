@@ -18,7 +18,7 @@ pub use emit::{block_shape, emits_natively, BlockFn, Compiler, Insn};
 
 use cfinterp::Cpu;
 use n64rt::bus::{CODE_LINE_BITS, RDRAM_SIZE};
-use n64rt::{Executor, Interp, N64Bus};
+use n64rt::{Executor, Interp, N64Bus, Ran};
 use std::collections::HashMap;
 
 struct Compiled {
@@ -30,6 +30,13 @@ struct Compiled {
 
 pub struct Jit {
     compiler: Compiler,
+    /// Compiled code by RDRAM word index, for the lookup on every block.
+    table: Vec<Option<BlockFn>>,
+    /// Run several blocks per call when nothing happens between them.
+    pub chain: bool,
+    /// Whether the loop (top, last instruction) may be idle: such loops go
+    /// back to the frame loop, which skips idle loops.
+    loops: HashMap<(u32, u32), bool>,
     /// Compiled blocks by guest start address (looked up, never iterated).
     blocks: HashMap<u32, Compiled>,
     /// Block start addresses per code line (looked up, never iterated as a map).
@@ -69,6 +76,9 @@ impl Jit {
     pub fn new() -> Jit {
         Jit {
             compiler: Compiler::new(),
+            table: vec![None; RDRAM_SIZE / 4],
+            chain: false,
+            loops: HashMap::new(),
             blocks: HashMap::new(),
             lines: HashMap::new(),
             interpreted_blocks: 0,
@@ -86,6 +96,14 @@ impl Jit {
     /// Instructions emitted natively / as helper calls, over all blocks.
     pub fn insn_counts(&self) -> (u64, u64) {
         (self.compiler.native_insns, self.compiler.helper_insns)
+    }
+
+    /// The recompiler as the game runs it: blocks chained between the
+    /// boundaries where the frame loop has work.
+    pub fn chained() -> Jit {
+        let mut j = Jit::new();
+        j.chain = true;
+        j
     }
 
     /// Finds the game's code from its entry point and compiles all of it now,
@@ -121,8 +139,12 @@ impl Jit {
 
     /// Forgets every compiled block (the code at those addresses changed).
     pub fn forget_blocks(&mut self) {
+        for c in self.blocks.values() {
+            self.table[c.pa / 4] = None;
+        }
         self.blocks.clear();
         self.lines.clear();
+        self.loops.clear();
     }
 
     fn word(rdram: &[u8], pa: usize) -> u32 {
@@ -137,6 +159,12 @@ impl Jit {
     fn block(&mut self, pc: u64, bus: &mut N64Bus) -> BlockFn {
         let key = pc as u32;
         if let Some(c) = self.blocks.get(&key) {
+            if let Some(pa) = code_pa(pc) {
+                if self.table[pa / 4].is_none() {
+                    // kseg0 and kseg1 aliases share the table slot.
+                    self.table[pa / 4] = Some(c.code);
+                }
+            }
             return c.code;
         }
         let insns = Self::shape(pc, bus);
@@ -157,6 +185,9 @@ impl Jit {
             self.lines.entry(line as u32).or_default().push(key);
         }
         self.blocks.insert(key, Compiled { code, words, pa });
+        if self.table[pa / 4].is_none() {
+            self.table[pa / 4] = Some(code);
+        }
     }
 
     /// Drops the blocks whose code changed in the lines written since the
@@ -172,7 +203,10 @@ impl Jit {
                 if same {
                     keep.push(key);
                 } else {
-                    self.blocks.remove(&key);
+                    if let Some(c) = self.blocks.remove(&key) {
+                        self.table[c.pa / 4] = None;
+                    }
+                    self.loops.clear();
                     self.invalidated_blocks += 1;
                 }
             }
@@ -184,17 +218,29 @@ impl Jit {
     }
 }
 
-impl Executor for Jit {
-    fn run_block(&mut self, cpu: &mut Cpu, bus: &mut N64Bus) -> u64 {
+impl Jit {
+    /// Whether the loop from `top` to `slot` could be an idle loop (then the
+    /// frame loop should see its boundary).
+    fn maybe_idle(&mut self, top: u32, slot: u32, bus: &N64Bus) -> bool {
+        *self.loops.entry((top, slot)).or_insert_with(|| {
+            let words: Vec<u32> = (top..=slot)
+                .step_by(4)
+                .map(|va| code_pa(va as i32 as i64 as u64).map_or(0x7C00_0000, |pa| Self::word(&bus.rdram, pa)))
+                .collect();
+            n64rt::idle::analyze(top, &words).is_some()
+        })
+    }
+
+    /// Runs one compiled block; returns (instructions, stop the chain).
+    fn one(&mut self, cpu: &mut Cpu, bus: &mut N64Bus) -> (u64, bool) {
         let pc = cpu.pc();
-        if code_pa(pc).is_none() {
-            self.interpreted_blocks += 1;
-            return Interp.run_block(cpu, bus);
-        }
         if !bus.dirty_lines.is_empty() {
             self.revalidate(bus);
         }
-        let f = self.block(pc, bus);
+        let f = match code_pa(pc).and_then(|pa| self.table[pa / 4]) {
+            Some(f) if (pc as u32) & 0xE000_0000 == 0x8000_0000 || self.blocks.contains_key(&(pc as u32)) => f,
+            _ => self.block(pc, bus),
+        };
         let start = cpu.cycles;
         let mut ctx = JitCtx {
             cpu,
@@ -203,12 +249,15 @@ impl Executor for Jit {
             code_lines: bus.code_lines.as_ptr(),
             branch_target: 0,
             interp_rest: 0,
+            stop: 0,
         };
         // SAFETY: the context points at the live machine for this call only.
         unsafe { f(&mut ctx) };
+        let mut stop = ctx.stop != 0;
         if ctx.interp_rest != 0 {
             // Code changed under this block: finish it fetching afresh.
             self.handed_over += 1;
+            stop = true;
             while cpu.block_pos != 0 {
                 cpu.step(bus);
                 bus.io_sync(cpu.cycles);
@@ -216,6 +265,38 @@ impl Executor for Jit {
         }
         // As the interpreter does after its last instruction.
         bus.io_sync(cpu.cycles);
-        cpu.cycles - start
+        (cpu.cycles - start, stop)
+    }
+}
+
+impl Executor for Jit {
+    fn run_block(&mut self, cpu: &mut Cpu, bus: &mut N64Bus, limit: u64) -> Ran {
+        // The first boundary the frame loop would act on: an event, the end
+        // of the frame, or Count reaching Compare (fixed now: after the
+        // match, "until compare" wraps around).
+        let deadline = limit.min(bus.next_event().unwrap_or(u64::MAX)).min(cpu.cycles + cpu.cycles_until_compare());
+        let mut total = 0;
+        loop {
+            let pc = cpu.pc();
+            let top = pc as u32;
+            if code_pa(pc).is_none() {
+                self.interpreted_blocks += 1;
+                let r = Interp.run_block(cpu, bus, limit);
+                return Ran { insns: total + r.insns, ..r };
+            }
+            let (n, stop) = self.one(cpu, bus);
+            total += n;
+            let done = Ran { insns: total, last_top: top, last_insns: n as u32 };
+            if !self.chain || stop || cpu.cycles >= deadline || !bus.dirty_lines.is_empty() {
+                return done;
+            }
+            // A jump back up into a loop that could be idle: let the frame
+            // loop see it (it skips idle loops).
+            let slot = top.wrapping_add(4 * (n as u32).saturating_sub(1));
+            let next = cpu.pc() as u32;
+            if next <= slot && slot - next < 64 && self.maybe_idle(next, slot, bus) {
+                return done;
+            }
+        }
     }
 }

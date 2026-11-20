@@ -42,8 +42,8 @@ pub fn same_in_both_with(jit: &mut cfjit::Jit, words: &[u32], regs: &[u64; 32], 
     let (mut ci, mut bi) = machine(words, regs);
     let (mut cj, mut bj) = machine(words, regs);
     for k in 0..blocks {
-        let ni = Interp.run_block(&mut ci, &mut bi);
-        let nj = jit.run_block(&mut cj, &mut bj);
+        let ni = Interp.run_block(&mut ci, &mut bi, u64::MAX).insns;
+        let nj = jit.run_block(&mut cj, &mut bj, u64::MAX).insns;
         assert_eq!(ni, nj, "{what}: block {k}: instruction count");
         assert_eq!(ci.state_bytes(), cj.state_bytes(), "{what}: block {k}: cpu state");
         assert_eq!(bi.state_bytes(), bj.state_bytes(), "{what}: block {k}: device state");
@@ -129,7 +129,7 @@ pub fn random_program(r: &mut Rng) -> Vec<u32> {
 }
 
 pub fn run_interp(cpu: &mut Cpu, bus: &mut N64Bus) -> u64 {
-    Interp.run_block(cpu, bus)
+    Interp.run_block(cpu, bus, u64::MAX).insns
 }
 
 pub fn read32(bus: &mut N64Bus, va: u32) -> u32 {

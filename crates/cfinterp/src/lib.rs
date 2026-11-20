@@ -8,7 +8,7 @@ pub mod cop0;
 mod fpu;
 
 pub use cop0::{Cop0, Fault, TlbEntry};
-pub use fpu::Fpu;
+pub use fpu::{Fpu, NAN_D, NAN_S};
 
 use cop0::*;
 use std::collections::HashSet;

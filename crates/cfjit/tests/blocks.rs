@@ -39,7 +39,7 @@ fn io_read_mid_block_sees_due_event() {
         if engine == 0 {
             run_interp(&mut cpu, &mut bus);
         } else {
-            jit.run_block(&mut cpu, &mut bus);
+            jit.run_block(&mut cpu, &mut bus, u64::MAX).insns;
         }
         assert_ne!(cpu.gpr[9] & 1, 0, "engine {engine}: the SP done event halted the RSP before the read");
         let _ = SP_STATUS;

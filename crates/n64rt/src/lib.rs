@@ -41,12 +41,24 @@ pub struct FrameOut {
     pub sample_rate: u32,
 }
 
-/// Runs the CPU one block at a time: the interpreter, or recompiled code.
+/// What one `run_block` call ran.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Ran {
+    /// Instructions run in all.
+    pub insns: u64,
+    /// Start address and length of the last block run (for idle loops).
+    pub last_top: u32,
+    pub last_insns: u32,
+}
+
+/// Runs the CPU block by block: the interpreter, or recompiled code.
 /// A block ends after a delay slot, a skipped likely slot, an exception or
-/// `eret`, or `cfinterp::BLOCK_MAX` instructions; `run_block` returns with
-/// `cpu.block_pos == 0` and says how many instructions it ran.
+/// `eret`, or `cfinterp::BLOCK_MAX` instructions; `run_block` returns at a
+/// block boundary (`cpu.block_pos == 0`). It may run several blocks, but
+/// only across boundaries where the frame loop would have nothing to do,
+/// and never past `limit` cycles.
 pub trait Executor {
-    fn run_block(&mut self, cpu: &mut Cpu, bus: &mut N64Bus) -> u64;
+    fn run_block(&mut self, cpu: &mut Cpu, bus: &mut N64Bus, limit: u64) -> Ran;
 }
 
 /// The reference interpreter, one instruction at a time.
@@ -54,7 +66,8 @@ pub trait Executor {
 pub struct Interp;
 
 impl Executor for Interp {
-    fn run_block(&mut self, cpu: &mut Cpu, bus: &mut N64Bus) -> u64 {
+    fn run_block(&mut self, cpu: &mut Cpu, bus: &mut N64Bus, _limit: u64) -> Ran {
+        let top = cpu.pc() as u32;
         let mut n = 0;
         loop {
             cpu.step(bus);
@@ -64,7 +77,7 @@ impl Executor for Interp {
                 bus.run_events();
             }
             if cpu.block_pos == 0 {
-                return n;
+                return Ran { insns: n, last_top: top, last_insns: n as u32 };
             }
         }
     }
@@ -129,8 +142,8 @@ impl Machine {
             if self.cpu.take_interrupt(&mut self.bus) {
                 continue;
             }
-            let top = self.cpu.pc() as u32;
-            let n = exec.run_block(&mut self.cpu, &mut self.bus) as u32;
+            let ran = exec.run_block(&mut self.cpu, &mut self.bus, end);
+            let (top, n) = (ran.last_top, ran.last_insns);
             self.bus.now = self.cpu.cycles;
             if self.bus.next_event().is_some_and(|t| t <= self.bus.now) {
                 self.bus.run_events();
