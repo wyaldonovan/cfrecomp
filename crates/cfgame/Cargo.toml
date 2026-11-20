@@ -11,3 +11,9 @@ n64rom = { path = "../n64rom" }
 n64rt = { path = "../n64rt" }
 rsp_gfx = { path = "../rsp_gfx" }
 render = { path = "../render" }
+n64types = { path = "../n64types" }
+wgpu = "25"
+pollster = "0.4"
+winit = "0.30"
+gilrs = "0.11"
+cpal = "0.15"

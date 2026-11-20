@@ -3,8 +3,7 @@
 //! Headless: `cfgame --rom <path> --headless --frames <n> [--shot <png>]
 //! [--shot-every <k>] [--wav <path>] [--press <from>-<to>:<hexbits>]...`
 
-mod png;
-
+use cfgame::{png, wav, window};
 use n64rom::Rom;
 use n64rt::{Machine, PadState};
 use std::collections::HashSet;
@@ -96,8 +95,13 @@ fn main() -> ExitCode {
         }
     };
     if !args.headless {
-        eprintln!("cfgame: the window is not built yet; use --headless");
-        return ExitCode::from(2);
+        return match window::run(m, window::Options { scale: args.scale }) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("cfgame: {e}");
+                ExitCode::from(1)
+            }
+        };
     }
     let mut gpu = if args.shot.is_some() {
         match render::Headless::new(args.scale) {
@@ -125,6 +129,8 @@ fn main() -> ExitCode {
     let mut origin_changes = 0u64;
     let mut last_origin = 0u32;
     let mut samples = 0usize;
+    let mut audio: Vec<i16> = Vec::new();
+    let mut audio_rate = 0u32;
     let (mut tris, mut texrects, mut fills, mut cimgs, mut synced) = (0usize, 0usize, 0usize, 0usize, 0usize);
     for f in 0..args.frames {
         let out = m.run_frame(pads_for(&args, f));
@@ -145,6 +151,12 @@ fn main() -> ExitCode {
         }
         origins.insert(out.vi.origin);
         samples += out.samples.len();
+        {
+            audio.extend_from_slice(&out.samples);
+            if out.sample_rate != 0 {
+                audio_rate = out.sample_rate;
+            }
+        }
         if let Some(g) = gpu.as_mut() {
             g.frame(&out.draws, &out.vi, &out.fb);
             let last = f + 1 == args.frames;
@@ -174,8 +186,24 @@ fn main() -> ExitCode {
     for (u, f) in &m.ucodes_seen {
         println!("ucode          {u:?} from frame {f}");
     }
-    println!("audio samples  {samples}");
+    println!("audio samples  {samples} at {audio_rate} Hz");
+    if audio_rate != 0 {
+        // Loudness per second, to check there is sound without listening.
+        let per_sec = audio_rate as usize * 2;
+        let rms: Vec<String> = audio
+            .chunks(per_sec)
+            .map(|c| {
+                let sq: f64 = c.iter().map(|&s| (s as f64) * (s as f64)).sum();
+                format!("{:.0}", (sq / c.len().max(1) as f64).sqrt())
+            })
+            .collect();
+        println!("audio rms/s    {}", rms.join(" "));
+    }
+    if let Some(path) = &args.wav {
+        if let Err(e) = wav::write(path, &audio, audio_rate.max(1)) {
+            eprintln!("cfgame: could not write {path}: {e}");
+        }
+    }
     println!("pc             {:08X}", m.cpu.pc() as u32);
-    let _ = &args.wav;
     ExitCode::SUCCESS
 }
