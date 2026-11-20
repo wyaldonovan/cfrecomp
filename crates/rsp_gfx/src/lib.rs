@@ -39,6 +39,11 @@ pub struct TextureRef {
     pub clamp_t: bool,
     pub mirror_s: bool,
     pub mirror_t: bool,
+    /// Texel coordinates are `s * s_scale - s_offset` (tile shift and origin).
+    pub s_offset: f32,
+    pub t_offset: f32,
+    pub s_scale: f32,
+    pub t_scale: f32,
 }
 
 impl PartialEq for TextureRef {
@@ -46,6 +51,8 @@ impl PartialEq for TextureRef {
         self.key == o.key
             && (self.clamp_s, self.clamp_t, self.mirror_s, self.mirror_t)
                 == (o.clamp_s, o.clamp_t, o.mirror_s, o.mirror_t)
+            && (self.s_offset, self.t_offset, self.s_scale, self.t_scale)
+                == (o.s_offset, o.t_offset, o.s_scale, o.t_scale)
     }
 }
 
@@ -147,6 +154,7 @@ pub struct RdpState {
     pub color_image: Image,
     pub z_image: u32,
     pub tmem: tmem::Tmem,
+    pub tex_cache: tmem::TexCache,
 }
 
 impl Default for RdpState {
@@ -167,6 +175,7 @@ impl Default for RdpState {
             color_image: Image::default(),
             z_image: 0,
             tmem: tmem::Tmem::default(),
+            tex_cache: tmem::TexCache::default(),
         }
     }
 }
