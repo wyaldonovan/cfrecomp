@@ -9,3 +9,4 @@ description = "Clay Fighter: Sculptor's Cut, recompiled from your own ROM"
 [dependencies]
 n64rom = { path = "../n64rom" }
 n64rt = { path = "../n64rt" }
+rsp_gfx = { path = "../rsp_gfx" }

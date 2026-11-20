@@ -23,6 +23,7 @@ version = "0.1.0"
 dependencies = [
  "n64rom",
  "n64rt",
+ "rsp_gfx",
 ]
 
 [[package]]

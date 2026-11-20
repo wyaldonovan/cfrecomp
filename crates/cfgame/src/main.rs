@@ -102,8 +102,20 @@ fn main() -> ExitCode {
     let mut origin_changes = 0u64;
     let mut last_origin = 0u32;
     let mut samples = 0usize;
+    let (mut tris, mut texrects, mut fills, mut cimgs, mut synced) = (0usize, 0usize, 0usize, 0usize, 0usize);
     for f in 0..args.frames {
         let out = m.run_frame(pads_for(&args, f));
+        for l in &out.draws {
+            synced += l.full_sync as usize;
+            for c in &l.cmds {
+                match c {
+                    rsp_gfx::DrawCmd::Tris { verts, .. } => tris += verts.len() / 3,
+                    rsp_gfx::DrawCmd::TexRect { .. } => texrects += 1,
+                    rsp_gfx::DrawCmd::FillRect { .. } => fills += 1,
+                    rsp_gfx::DrawCmd::SetColorImage { .. } => cimgs += 1,
+                }
+            }
+        }
         if out.vi.origin != last_origin {
             origin_changes += 1;
             last_origin = out.vi.origin;
@@ -120,6 +132,7 @@ fn main() -> ExitCode {
     println!("vi acks        {}", m.bus.vi_acks);
     println!("vi origins     {} distinct, {} changes", origins.len(), origin_changes);
     println!("rsp tasks      gfx {} audio {} other {}", m.gfx_tasks, m.audio_tasks, m.other_tasks);
+    println!("draws          {tris} triangles, {texrects} texrects, {fills} fills, {cimgs} color images; {synced} lists full-synced");
     for (u, f) in &m.ucodes_seen {
         println!("ucode          {u:?} from frame {f}");
     }
