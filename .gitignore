@@ -1,0 +1,5 @@
+/target/
+# Your own ROM and anything derived from it. Nothing from the game is ever committed.
+/orig/
+/build/
+/out/
