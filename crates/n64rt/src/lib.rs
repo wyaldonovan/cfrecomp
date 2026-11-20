@@ -11,13 +11,15 @@ mod dp;
 mod mi;
 mod pi;
 mod pif;
+pub mod rsp;
 mod si;
 mod sp;
 mod vi;
 
 pub use boot::BootError;
 pub use bus::N64Bus;
-pub use n64types::{PadState, ViSnapshot};
+pub use n64types::{OsTask, PadState, Ucode, ViSnapshot};
+pub use rsp_gfx::DrawList;
 
 use bus::*;
 use cfinterp::Cpu;
@@ -27,7 +29,9 @@ use sha2::{Digest, Sha256};
 /// What one video field produced.
 pub struct FrameOut {
     pub vi: ViSnapshot,
-    /// Interleaved L/R samples the game queued this frame.
+    /// What each graphics task of this field drew, in order.
+    pub draws: Vec<DrawList>,
+    /// Interleaved L/R samples the game queued this field.
     pub samples: Vec<i16>,
     pub sample_rate: u32,
 }
@@ -39,6 +43,11 @@ pub struct Machine {
     pub gfx_tasks: u64,
     pub audio_tasks: u64,
     pub other_tasks: u64,
+    /// Each distinct microcode the game ran, with the frame it first ran in.
+    pub ucodes_seen: Vec<(Ucode, u64)>,
+    gfx: rsp_gfx::GfxState,
+    audio: rsp_audio::AudioState,
+    draws: Vec<DrawList>,
 }
 
 impl Machine {
@@ -46,7 +55,18 @@ impl Machine {
         let mut cpu = Cpu::new();
         let mut bus = N64Bus::new(Rom::from_bytes(rom.bytes().to_vec()).expect("already a valid ROM"));
         boot::boot(&rom, &mut cpu, &mut bus)?;
-        Ok(Machine { cpu, bus, frame: 0, gfx_tasks: 0, audio_tasks: 0, other_tasks: 0 })
+        Ok(Machine {
+            cpu,
+            bus,
+            frame: 0,
+            gfx_tasks: 0,
+            audio_tasks: 0,
+            other_tasks: 0,
+            ucodes_seen: Vec::new(),
+            gfx: Default::default(),
+            audio: Default::default(),
+            draws: Vec::new(),
+        })
     }
 
     /// Runs exactly one video field: `CYCLES_PER_FIELD` instructions, with
@@ -71,7 +91,7 @@ impl Machine {
             }
             if self.bus.sp.start_requested {
                 self.bus.sp.start_requested = false;
-                self.start_rsp_task();
+                self.run_rsp_task();
             }
         }
         self.frame += 1;
@@ -86,29 +106,46 @@ impl Machine {
                 h_start: r[9],
                 v_start: r[10],
             },
+            draws: std::mem::take(&mut self.draws),
             samples: self.bus.ai.take_samples(),
             sample_rate: self.bus.ai.sample_rate(),
         }
     }
 
-    /// The game started the RSP. For now the task completes at once.
-    fn start_rsp_task(&mut self) {
-        let kind = u32::from_be_bytes(self.bus.dmem[0xFC0..0xFC4].try_into().unwrap());
+    /// The game started the RSP: run the task in Rust, then signal it done.
+    fn run_rsp_task(&mut self) {
+        let task = OsTask::from_dmem(&self.bus.dmem);
+        let ucode = rsp::identify(&self.bus.rdram, &task);
         if std::env::var_os("CF_LOG_SP").is_some() {
-            let w = |i: usize| u32::from_be_bytes(self.bus.dmem[0xFC0 + i * 4..0xFC4 + i * 4].try_into().unwrap());
-            eprintln!(
-                "sp: task kind {kind} flags {:08X} ucode {:08X} data {:08X}+{:X} at cycle {} frame {}",
-                w(1), w(4), w(14), w(15), self.cpu.cycles, self.frame
-            );
+            eprintln!("sp: frame {} cycle {} {ucode:?} {task:08X?}", self.frame, self.cpu.cycles);
         }
-        match kind {
-            1 => self.gfx_tasks += 1,
-            2 => self.audio_tasks += 1,
-            _ => self.other_tasks += 1,
+        if !self.ucodes_seen.iter().any(|(u, _)| *u == ucode) {
+            if let Ucode::Unknown(id) = ucode {
+                eprintln!(
+                    "n64rt: unknown microcode in a kind {} task: {:?}",
+                    task.kind,
+                    String::from_utf8_lossy(&id).trim_end_matches('\0')
+                );
+            }
+            self.ucodes_seen.push((ucode, self.frame));
         }
-        self.bus.schedule(200, Event::SpDone);
-        if kind == 1 {
-            self.bus.schedule(400, Event::DpDone);
+        let mut sync = false;
+        match ucode {
+            Ucode::Audio => {
+                self.audio_tasks += 1;
+                rsp_audio::run_task(&mut self.bus.rdram, &task, &mut self.audio);
+            }
+            Ucode::Unknown(_) => self.other_tasks += 1,
+            _ => {
+                self.gfx_tasks += 1;
+                let list = rsp_gfx::run_task(&mut self.bus.rdram, &task, ucode, &mut self.gfx);
+                sync = list.full_sync;
+                self.draws.push(list);
+            }
+        }
+        self.bus.schedule(200 + task.data_size as u64 / 8, Event::SpDone);
+        if sync {
+            self.bus.schedule(400 + task.data_size as u64 / 8, Event::DpDone);
         }
     }
 

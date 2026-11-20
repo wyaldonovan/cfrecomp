@@ -162,6 +162,56 @@ fn finished_task_sets_task_done_and_interrupts() {
 }
 
 #[test]
+fn ostask_parses_from_dmem() {
+    let mut dmem = [0u8; 0x1000];
+    for i in 0..16u32 {
+        dmem[0xFC0 + i as usize * 4..0xFC4 + i as usize * 4].copy_from_slice(&(0x100 * i + 1).to_be_bytes());
+    }
+    let t = n64types::OsTask::from_dmem(&dmem);
+    assert_eq!(t.kind, 1);
+    assert_eq!(t.ucode, 0x401);
+    assert_eq!(t.ucode_data, 0x601);
+    assert_eq!(t.ucode_data_size, 0x701);
+    assert_eq!(t.data_ptr, 0xC01);
+    assert_eq!(t.yield_data_size, 0xF01);
+}
+
+fn task_with_data(rdram: &mut [u8], text: &[u8], at: usize) -> n64types::OsTask {
+    rdram[0x10000 + at..0x10000 + at + text.len()].copy_from_slice(text);
+    n64types::OsTask { kind: 1, ucode_data: 0x8001_0000, ucode_data_size: 0x800, ..Default::default() }
+}
+
+#[test]
+fn identifies_f3dex_variants_by_string() {
+    use n64types::Ucode;
+    let cases: [(&[u8], Ucode); 4] = [
+        (b"RSP Gfx ucode F3DEX.NoN     1.21 Yoshitaka Yasumoto Nintendo.", Ucode::F3dex121),
+        (b"RSP Gfx ucode F3DLX.NoN     1.21 Yoshitaka Yasumoto Nintendo.", Ucode::F3dlx121Non),
+        (b"RSP Gfx ucode F3DLX.Rej     1.21 Yoshitaka Yasumoto Nintendo.", Ucode::F3dlx121Rej),
+        (b"RSP Gfx ucode F3DLP.Rej     1.21 Yoshitaka Yasumoto Nintendo.", Ucode::F3dlp121Rej),
+    ];
+    for (text, want) in cases {
+        let mut rdram = vec![0u8; 0x40_0000];
+        let t = task_with_data(&mut rdram, text, 0x130);
+        assert_eq!(n64rt::rsp::identify(&rdram, &t), want);
+    }
+}
+
+#[test]
+fn unknown_gfx_ucode_is_unknown() {
+    let mut rdram = vec![0u8; 0x40_0000];
+    let t = task_with_data(&mut rdram, b"RSP Gfx ucode S2DEX  fifo 1.05 Yoshitaka Yasumoto", 0x10);
+    assert!(matches!(n64rt::rsp::identify(&rdram, &t), n64types::Ucode::Unknown(_)));
+}
+
+#[test]
+fn audio_task_is_audio() {
+    let rdram = vec![0u8; 0x40_0000];
+    let t = n64types::OsTask { kind: 2, ..Default::default() };
+    assert_eq!(n64rt::rsp::identify(&rdram, &t), n64types::Ucode::Audio);
+}
+
+#[test]
 fn sp_dma_copies_rdram_to_dmem() {
     let mut b = bus();
     b.write32(0x4000, 0x1122_3344);

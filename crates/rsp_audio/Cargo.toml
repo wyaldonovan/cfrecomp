@@ -1,0 +1,10 @@
+[package]
+name = "rsp_audio"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Replaces the RSP audio microcode (libultra ABI) at command level"
+
+[dependencies]
+n64types = { path = "../n64types" }

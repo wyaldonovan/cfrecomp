@@ -120,6 +120,9 @@ fn main() -> ExitCode {
     println!("vi acks        {}", m.bus.vi_acks);
     println!("vi origins     {} distinct, {} changes", origins.len(), origin_changes);
     println!("rsp tasks      gfx {} audio {} other {}", m.gfx_tasks, m.audio_tasks, m.other_tasks);
+    for (u, f) in &m.ucodes_seen {
+        println!("ucode          {u:?} from frame {f}");
+    }
     println!("audio samples  {samples}");
     println!("pc             {:08X}", m.cpu.pc() as u32);
     let _ = (&args.shot, args.shot_every, &args.wav, args.scale);

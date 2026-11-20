@@ -1,0 +1,10 @@
+[package]
+name = "rsp_gfx"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Replaces the RSP graphics microcode (F3DEX 1.21 family) at command level"
+
+[dependencies]
+n64types = { path = "../n64types" }

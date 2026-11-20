@@ -91,12 +91,28 @@ dependencies = [
  "cfinterp",
  "n64rom",
  "n64types",
+ "rsp_audio",
+ "rsp_gfx",
  "sha2",
 ]
 
 [[package]]
 name = "n64types"
 version = "0.1.0"
+
+[[package]]
+name = "rsp_audio"
+version = "0.1.0"
+dependencies = [
+ "n64types",
+]
+
+[[package]]
+name = "rsp_gfx"
+version = "0.1.0"
+dependencies = [
+ "n64types",
+]
 
 [[package]]
 name = "sha2"
