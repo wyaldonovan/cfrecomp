@@ -608,7 +608,75 @@ impl Compiler {
         self.count
     }
 
+    /// Compiles one block and makes it executable.
     pub fn compile(&mut self, insns: &[Insn]) -> BlockFn {
+        let id = self.define(insns);
+        self.module.finalize_definitions().expect("finalize block");
+        self.code_of(id)
+    }
+
+    /// Compiles many blocks, making them executable together (one memory
+    /// protection change instead of one per block).
+    pub fn compile_many(&mut self, blocks: &[Vec<Insn>]) -> Vec<BlockFn> {
+        for b in blocks {
+            self.count(b);
+        }
+        // Machine code is built on every core; our code has no relocations
+        // (helper addresses are constants), so the bytes go in as they are.
+        let opts = BuildOpts {
+            ptr: self.module.target_config().pointer_type(),
+            cc: self.module.isa().default_call_conv(),
+            journal: self.journal,
+            plant: self.plant_addu_as_subu,
+        };
+        let sig = self.block_sig();
+        let isa = self.module.isa();
+        let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).min(32);
+        let chunk = blocks.len().div_ceil(threads).max(1);
+        let compiled: Vec<(Vec<u8>, u32)> = std::thread::scope(|scope| {
+            let handles: Vec<_> = blocks
+                .chunks(chunk)
+                .map(|part| {
+                    let sig = sig.clone();
+                    scope.spawn(move || {
+                        let mut ctx = Context::new();
+                        let mut fctx = FunctionBuilderContext::new();
+                        let mut out = Vec::with_capacity(part.len());
+                        for insns in part {
+                            ctx.func.signature = sig.clone();
+                            build_block(&mut ctx.func, &mut fctx, insns, opts);
+                            let code = ctx
+                                .compile(isa, &mut cranelift_codegen::control::ControlPlane::default())
+                                .expect("compile block");
+                            assert!(code.buffer.relocs().is_empty(), "block code must not need relocations");
+                            out.push((code.code_buffer().to_vec(), code.buffer.alignment));
+                            ctx.clear();
+                        }
+                        out
+                    })
+                })
+                .collect();
+            handles.into_iter().flat_map(|h| h.join().expect("compiler thread")).collect()
+        });
+        let ids: Vec<_> = compiled
+            .iter()
+            .map(|(bytes, align)| {
+                let id = self.declare();
+                self.module.define_function_bytes(id, *align as u64, bytes, &[]).expect("define block");
+                id
+            })
+            .collect();
+        self.module.finalize_definitions().expect("finalize blocks");
+        ids.into_iter().map(|id| self.code_of(id)).collect()
+    }
+
+    fn code_of(&mut self, id: cranelift_module::FuncId) -> BlockFn {
+        let code = self.module.get_finalized_function(id);
+        // SAFETY: every block function is built with exactly this signature.
+        unsafe { std::mem::transmute::<*const u8, BlockFn>(code) }
+    }
+
+    fn count(&mut self, insns: &[Insn]) {
         for i in insns {
             if emits_natively(i.word) {
                 self.native_insns += 1;
@@ -616,11 +684,51 @@ impl Compiler {
                 self.helper_insns += 1;
             }
         }
-        let ptr = self.module.target_config().pointer_type();
-        let cc = self.module.isa().default_call_conv();
+    }
+
+    fn block_sig(&self) -> Signature {
         let mut sig = self.module.make_signature();
-        sig.params.push(AbiParam::new(ptr));
-        self.ctx.func.signature = sig.clone();
+        sig.params.push(AbiParam::new(self.module.target_config().pointer_type()));
+        sig
+    }
+
+    fn declare(&mut self) -> cranelift_module::FuncId {
+        let name = format!("block{}", self.count);
+        self.count += 1;
+        let sig = self.block_sig();
+        self.module.declare_function(&name, Linkage::Local, &sig).expect("declare block")
+    }
+
+    fn define(&mut self, insns: &[Insn]) -> cranelift_module::FuncId {
+        self.count(insns);
+        let opts = BuildOpts {
+            ptr: self.module.target_config().pointer_type(),
+            cc: self.module.isa().default_call_conv(),
+            journal: self.journal,
+            plant: self.plant_addu_as_subu,
+        };
+        self.ctx.func.signature = self.block_sig();
+        build_block(&mut self.ctx.func, &mut self.fctx, insns, opts);
+        let id = self.declare();
+        self.module.define_function(id, &mut self.ctx).expect("compile block");
+        self.module.clear_context(&mut self.ctx);
+        id
+    }
+}
+
+/// What building a block's IR depends on, apart from the instructions.
+#[derive(Clone, Copy)]
+struct BuildOpts {
+    ptr: Type,
+    cc: cranelift_codegen::isa::CallConv,
+    journal: bool,
+    plant: bool,
+}
+
+/// Builds the IR of one block into `func` (whose signature is set).
+fn build_block(func: &mut cranelift_codegen::ir::Function, fctx: &mut FunctionBuilderContext, insns: &[Insn], o: BuildOpts) {
+    {
+        let (ptr, cc) = (o.ptr, o.cc);
 
         let mut exec_sig = Signature::new(cc);
         exec_sig.params.extend([AbiParam::new(ptr), AbiParam::new(types::I64), AbiParam::new(types::I32), AbiParam::new(types::I32)]);
@@ -632,7 +740,7 @@ impl Compiler {
         let mut three_sig = Signature::new(cc);
         three_sig.params.extend([AbiParam::new(ptr), AbiParam::new(types::I32), AbiParam::new(types::I64)]);
 
-        let mut b = FunctionBuilder::new(&mut self.ctx.func, &mut self.fctx);
+        let mut b = FunctionBuilder::new(func, fctx);
         let exec = b.import_signature(exec_sig);
         let two = b.import_signature(two_sig);
         let three = b.import_signature(three_sig);
@@ -648,7 +756,7 @@ impl Compiler {
         b.declare_var(pend, types::I32);
         let zero = b.ins().iconst(types::I32, 0);
         b.def_var(pend, zero);
-        let (journal, plant) = (self.journal, self.plant_addu_as_subu);
+        let (journal, plant) = (o.journal, o.plant);
         let mut e = Emit { b, ptr, ctxv, cpu, rdram, code_lines, pend, exec, two, three, exit, journal, plant };
 
         let mut ended = false;
@@ -718,15 +826,5 @@ impl Compiler {
         b.ins().return_(&[]);
         b.seal_all_blocks();
         b.finalize();
-
-        let name = format!("block{}", self.count);
-        self.count += 1;
-        let id = self.module.declare_function(&name, Linkage::Local, &sig).expect("declare block");
-        self.module.define_function(id, &mut self.ctx).expect("compile block");
-        self.module.clear_context(&mut self.ctx);
-        self.module.finalize_definitions().expect("finalize block");
-        let code = self.module.get_finalized_function(id);
-        // SAFETY: the function was built with exactly this signature.
-        unsafe { std::mem::transmute::<*const u8, BlockFn>(code) }
     }
 }

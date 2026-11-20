@@ -143,3 +143,34 @@ fn verify_catches_a_planted_codegen_bug() {
     let v = verify_run(200, true);
     assert!(v.mismatches > 0, "a miscompiled ADDU went unnoticed");
 }
+
+#[test]
+#[ignore]
+fn most_code_is_compiled_before_it_runs() {
+    let mut m = machine();
+    let t = std::time::Instant::now();
+    let mut jit = cfjit::Jit::new();
+    jit.precompile(&mut m.bus, m.entry);
+    let secs = t.elapsed().as_secs_f64();
+    let pre = jit.compiled_blocks();
+    for f in 0..4000 {
+        m.run_frame_with(script(f), &mut jit);
+    }
+    let late = jit.compiled_blocks() - pre;
+    println!("precompiled {pre} blocks in {secs:.2} s; {late} compiled late over 4000 frames");
+    assert!((late as f64) < 0.10 * (pre + late) as f64, "{late} late of {}", pre + late);
+}
+
+#[test]
+#[ignore]
+fn late_blocks_still_agree() {
+    let mut a = machine();
+    let mut b = machine();
+    let mut jit = cfjit::Jit::new();
+    jit.precompile(&mut b.bus, b.entry);
+    for f in 0..4000 {
+        a.run_frame(script(f));
+        b.run_frame_with(script(f), &mut jit);
+        assert!(a.state_hash() == b.state_hash(), "engines differ after frame {f}");
+    }
+}

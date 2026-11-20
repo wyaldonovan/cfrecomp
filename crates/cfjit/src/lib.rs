@@ -6,11 +6,13 @@
 //! equal the interpreter's, bit for bit.
 
 mod ctx;
+mod discover;
 mod emit;
 mod helpers;
 mod verify;
 
 pub use ctx::JitCtx;
+pub use discover::discover;
 pub use verify::Verify;
 pub use emit::{block_shape, emits_natively, BlockFn, Compiler, Insn};
 
@@ -38,6 +40,8 @@ pub struct Jit {
     pub invalidated_blocks: u64,
     /// Blocks the interpreter finished because code changed under them.
     pub handed_over: u64,
+    /// Blocks compiled by `precompile`.
+    pub precompiled: u64,
 }
 
 impl Default for Jit {
@@ -70,6 +74,7 @@ impl Jit {
             interpreted_blocks: 0,
             invalidated_blocks: 0,
             handed_over: 0,
+            precompiled: 0,
         }
     }
 
@@ -81,6 +86,25 @@ impl Jit {
     /// Instructions emitted natively / as helper calls, over all blocks.
     pub fn insn_counts(&self) -> (u64, u64) {
         (self.compiler.native_insns, self.compiler.helper_insns)
+    }
+
+    /// Finds the game's code from its entry point and compiles all of it now,
+    /// before the first frame. Returns how many blocks it compiled.
+    pub fn precompile(&mut self, bus: &mut N64Bus, entry: u32) -> u64 {
+        let end = entry.wrapping_add(0x10_0000).min(0x8000_0000 + RDRAM_SIZE as u32);
+        let starts: Vec<u64> = discover(&bus.rdram, &[entry], (entry, end))
+            .into_iter()
+            .map(|a| a as i32 as i64 as u64)
+            .filter(|pc| !self.blocks.contains_key(&(*pc as u32)))
+            .collect();
+        let before = self.compiler.compiled();
+        let shapes: Vec<Vec<Insn>> = starts.iter().map(|&pc| Self::shape(pc, bus)).collect();
+        let codes = self.compiler.compile_many(&shapes);
+        for ((pc, insns), code) in starts.iter().zip(&shapes).zip(codes) {
+            self.install(*pc, insns, code, bus);
+        }
+        self.precompiled = self.compiler.compiled() - before;
+        self.precompiled
     }
 
     /// A recompiler whose native stores journal what they overwrite.
@@ -105,14 +129,25 @@ impl Jit {
         u32::from_be_bytes(rdram[pa..pa + 4].try_into().unwrap())
     }
 
+    fn shape(pc: u64, bus: &N64Bus) -> Vec<Insn> {
+        let rdram = &bus.rdram;
+        block_shape(pc, |a| code_pa(a).map(|pa| Self::word(rdram, pa)))
+    }
+
     fn block(&mut self, pc: u64, bus: &mut N64Bus) -> BlockFn {
         let key = pc as u32;
         if let Some(c) = self.blocks.get(&key) {
             return c.code;
         }
-        let rdram = &bus.rdram;
-        let insns = block_shape(pc, |a| code_pa(a).map(|pa| Self::word(rdram, pa)));
+        let insns = Self::shape(pc, bus);
         let code = self.compiler.compile(&insns);
+        self.install(pc, &insns, code, bus);
+        code
+    }
+
+    /// Records a compiled block and marks its code lines.
+    fn install(&mut self, pc: u64, insns: &[Insn], code: BlockFn, bus: &mut N64Bus) {
+        let key = pc as u32;
         let pa = code_pa(pc).expect("checked by the caller");
         let words: Vec<u32> = insns.iter().map(|i| i.word).collect();
         let first = pa >> CODE_LINE_BITS;
@@ -122,7 +157,6 @@ impl Jit {
             self.lines.entry(line as u32).or_default().push(key);
         }
         self.blocks.insert(key, Compiled { code, words, pa });
-        code
     }
 
     /// Drops the blocks whose code changed in the lines written since the
