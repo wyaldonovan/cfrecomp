@@ -8,6 +8,7 @@ mod ai;
 mod boot;
 pub mod bus;
 mod dp;
+pub mod idle;
 mod mi;
 mod pi;
 mod pif;
@@ -22,7 +23,7 @@ pub use n64types::{OsTask, PadState, Ucode, ViSnapshot};
 pub use rsp_gfx::DrawList;
 
 use bus::*;
-use cfinterp::Cpu;
+use cfinterp::{Bus, Cpu};
 use n64rom::Rom;
 use sha2::{Digest, Sha256};
 
@@ -51,6 +52,13 @@ pub struct Machine {
     gfx: rsp_gfx::GfxState,
     audio: rsp_audio::AudioState,
     draws: Vec<DrawList>,
+    /// Skip idle loops (exact; off only to prove that).
+    pub idle_skip: bool,
+    /// Instructions skipped in idle loops so far.
+    pub idle_skipped: u64,
+    idle_cache: std::collections::HashMap<(u32, u32), Option<idle::IdleLoop>>,
+    /// The last idle-loop top reached, and when.
+    idle_last: (u32, u64),
 }
 
 impl Machine {
@@ -69,6 +77,10 @@ impl Machine {
             gfx: Default::default(),
             audio: Default::default(),
             draws: Vec::new(),
+            idle_skip: true,
+            idle_skipped: 0,
+            idle_cache: Default::default(),
+            idle_last: (0, 0),
         })
     }
 
@@ -83,6 +95,7 @@ impl Machine {
         let vi_at = start + self.bus.vi.intr_offset();
         let mut vi_done = false;
         while self.cpu.cycles < end {
+            let before = self.cpu.pc();
             self.cpu.step(&mut self.bus);
             self.bus.now = self.cpu.cycles;
             if !vi_done && self.bus.now >= vi_at {
@@ -95,6 +108,11 @@ impl Machine {
             if self.bus.sp.start_requested {
                 self.bus.sp.start_requested = false;
                 self.run_rsp_task();
+            }
+            let after = self.cpu.pc();
+            if self.idle_skip && after < before && before - after < 64 {
+                let limit = if vi_done { end } else { end.min(vi_at) };
+                self.skip_idle(after as u32, before as u32, limit);
             }
         }
         self.frame += 1;
@@ -119,6 +137,65 @@ impl Machine {
             samples: self.bus.ai.take_samples(),
             sample_rate: self.bus.ai.sample_rate(),
         }
+    }
+
+    /// The delay slot at `slot` just jumped back to `top`. If that loop is
+    /// idle, move time on by whole passes, stopping short of anything that
+    /// could change what it reads: the next event, the VI interrupt, the
+    /// Count/Compare interrupt, or `limit`.
+    fn skip_idle(&mut self, top: u32, slot: u32, limit: u64) {
+        let key = (top, slot);
+        if !self.idle_cache.contains_key(&key) {
+            let words: Vec<u32> = (top..=slot)
+                .step_by(4)
+                .map(|va| match va {
+                    0x8000_0000..=0xBFFF_FFFF => {
+                        let pa = (va & 0x1FFF_FFFF) as usize;
+                        self.bus.rdram.get(pa..pa + 4).map_or(0, |b| u32::from_be_bytes(b.try_into().unwrap()))
+                    }
+                    _ => 0x7C00_0000, // not RAM we can read safely: never idle
+                })
+                .collect();
+            self.idle_cache.insert(key, idle::analyze(top, &words));
+        }
+        let Some(l) = self.idle_cache[&key].as_ref() else { return };
+        // Only after one whole uninterrupted pass with the RAM as it is now:
+        // an interrupt may have changed it mid-pass, and the pass that saw
+        // the old values says nothing about the next one.
+        let now = self.cpu.cycles;
+        let (last_top, last_at) = std::mem::replace(&mut self.idle_last, (top, now));
+        if last_top != top || now - last_at != l.len {
+            return;
+        }
+        // An interrupt raised by this very instruction is taken by the next
+        // one: never skip past it.
+        let st = self.cpu.cop0.status;
+        let ip2 = if self.bus.interrupt_pending() { 1 << 10 } else { 0 };
+        if st & 1 != 0 && st & 6 == 0 && (self.cpu.cop0.cause | ip2) & st & 0xFF00 != 0 {
+            return;
+        }
+        // Every load must read RDRAM (not a device register that changes).
+        for &(base, imm) in &l.loads {
+            let va = (self.cpu.gpr[base as usize] as u32).wrapping_add(imm as i32 as u32);
+            if !(0x8000_0000..=0xBFFF_FFFF).contains(&va) || (va & 0x1FFF_FFFF) as usize >= RDRAM_SIZE {
+                return;
+            }
+        }
+        let mut stop = limit.min(now + self.cpu.cycles_until_compare());
+        if let Some(t) = self.bus.next_event() {
+            stop = stop.min(t);
+        }
+        if stop <= now + 1 {
+            return;
+        }
+        let passes = (stop - 1 - now) / l.len;
+        if passes == 0 {
+            return;
+        }
+        let n = passes * l.len;
+        self.cpu.advance(n);
+        self.bus.now = self.cpu.cycles;
+        self.idle_skipped += n;
     }
 
     /// The game started the RSP: run the task in Rust, then signal it done.

@@ -11,5 +11,6 @@ n64types = { path = "../n64types" }
 n64rom = { path = "../n64rom" }
 cfinterp = { path = "../cfinterp" }
 sha2 = "0.10"
+vr4300 = { path = "../vr4300" }
 rsp_gfx = { path = "../rsp_gfx" }
 rsp_audio = { path = "../rsp_audio" }

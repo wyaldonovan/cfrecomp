@@ -42,6 +42,8 @@ pub struct N64Bus {
     /// Emulated time: the CPU's cycle count, set by the machine each step.
     pub now: u64,
     events: Vec<(u64, u64, Event)>,
+    /// When the earliest event is due: checked after every instruction.
+    next_due: Option<u64>,
     seq: u64,
     pub unmapped: u32,
     /// Writes to VI_V_CURRENT: VI interrupts the game acknowledged.
@@ -66,6 +68,7 @@ impl N64Bus {
             rom: std::sync::Arc::new(rom.bytes().to_vec()),
             now: 0,
             events: Vec::new(),
+            next_due: None,
             seq: 0,
             unmapped: 0,
             vi_acks: 0,
@@ -84,7 +87,9 @@ impl N64Bus {
 
     pub fn schedule(&mut self, after: u64, e: Event) {
         self.seq += 1;
-        self.events.push((self.now + after, self.seq, e));
+        let at = self.now + after;
+        self.events.push((at, self.seq, e));
+        self.next_due = Some(self.next_due.map_or(at, |d| d.min(at)));
     }
 
     /// Runs every event due at or before `now`, in time order.
@@ -97,6 +102,7 @@ impl N64Bus {
                 .filter(|(_, (t, _, _))| *t <= self.now)
                 .min_by_key(|(_, (t, s, _))| (*t, *s))
             else {
+                self.next_due = self.events.iter().map(|(t, _, _)| *t).min();
                 return;
             };
             let (_, _, e) = self.events.swap_remove(i);
@@ -106,7 +112,7 @@ impl N64Bus {
 
     /// When the next event is due, if any.
     pub fn next_event(&self) -> Option<u64> {
-        self.events.iter().map(|(t, _, _)| *t).min()
+        self.next_due
     }
 
     fn handle(&mut self, e: Event) {

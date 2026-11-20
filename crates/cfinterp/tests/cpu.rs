@@ -188,6 +188,52 @@ fn tlb_maps_kuseg() {
 }
 
 #[test]
+fn advance_matches_stepping_a_self_loop() {
+    // A nop, then `j .` (to 0x80000004) with a nop slot: whole iterations of
+    // the loop only move time on. Starts are at the loop top, with odd and
+    // even cycle counts.
+    for (start, n) in [(1u64, 1000u64), (3, 64), (9, 2), (1, 2), (5, 4_000_000)] {
+        let mut bus = TestBus::new();
+        bus.put(0, &[NOP, 0x0800_0001, NOP]);
+        let mut a = cpu_at_reset();
+        a.cop0.wired = 5;
+        a.cop0.compare = 0xFFFF_0000;
+        for _ in 0..start {
+            a.step(&mut bus);
+        }
+        let mut b = a.clone();
+        for _ in 0..n {
+            a.step(&mut bus);
+        }
+        b.advance(n);
+        assert_eq!(a.cycles, b.cycles, "start {start} n {n}");
+        assert_eq!(a.cop0.count, b.cop0.count, "count, start {start} n {n}");
+        assert_eq!(a.cop0.random, b.cop0.random, "random, start {start} n {n}");
+        assert_eq!(a.pc(), b.pc());
+    }
+}
+
+#[test]
+fn cycles_until_compare_counts_to_the_ip7_tick() {
+    let mut bus = TestBus::new();
+    bus.put(0, &[0x0800_0000, NOP]);
+    for start in [0u64, 1] {
+        let mut c = cpu_at_reset();
+        c.cop0.compare = 10;
+        for _ in 0..start {
+            c.step(&mut bus);
+        }
+        let k = c.cycles_until_compare();
+        for _ in 0..k - 1 {
+            c.step(&mut bus);
+        }
+        assert_eq!(c.cop0.cause & (1 << 15), 0, "not yet, start {start}");
+        c.step(&mut bus);
+        assert_ne!(c.cop0.cause & (1 << 15), 0, "now, start {start}");
+    }
+}
+
+#[test]
 fn tlb_miss_goes_to_refill_vector() {
     let (c, _) = run(&[i(0x23, 0, T0, 0x10)], 1); // lw t0, 0x10($zero): kuseg, no entry
     assert_eq!(c.pc(), 0xFFFF_FFFF_8000_0000);

@@ -183,6 +183,26 @@ impl Cop0 {
         self.random = if self.random <= self.wired { 31 } else { self.random - 1 };
     }
 
+    /// `n` instructions' worth of `tick_random`, in constant time.
+    pub fn advance_random(&mut self, n: u64) {
+        if n == 0 {
+            return;
+        }
+        if self.wired >= 31 {
+            self.random = 31;
+            return;
+        }
+        let mut n = n;
+        if self.random > 31 || self.random < self.wired {
+            self.tick_random();
+            n -= 1;
+        }
+        // Random walks 31, 30, ..., wired, then back to 31.
+        let len = (32 - self.wired) as u64;
+        let idx = (31 - self.random) as u64;
+        self.random = 31 - ((idx + n) % len) as u32;
+    }
+
     /// Translates a virtual address (32-bit addressing, as the N64 uses).
     pub fn translate(&self, va: u64, write: bool) -> Result<u32, Fault> {
         let v = va as u32;

@@ -127,6 +127,34 @@ impl Cpu {
         self.tick();
     }
 
+    /// Moves time on by `n` instructions that change nothing else, exactly as
+    /// stepping an idle loop `n` times would. The caller keeps `n` below
+    /// `cycles_until_compare()` and every other event, so nothing is missed.
+    pub fn advance(&mut self, n: u64) {
+        let old = self.cycles;
+        self.cycles += n;
+        let incs = self.cycles / 2 - old / 2;
+        let k = self.cop0.compare.wrapping_sub(self.cop0.count) as u64;
+        let k = if k == 0 { 1 << 32 } else { k };
+        if k <= incs {
+            self.cop0.cause |= CAUSE_IP7;
+        }
+        self.cop0.count = self.cop0.count.wrapping_add(incs as u32);
+        self.cop0.advance_random(n);
+    }
+
+    /// Instructions until Count reaches Compare (the IP7 tick), counting the
+    /// instruction that reaches it.
+    pub fn cycles_until_compare(&self) -> u64 {
+        let k = self.cop0.compare.wrapping_sub(self.cop0.count) as u64;
+        let k = if k == 0 { 1 << 32 } else { k };
+        if self.cycles % 2 == 0 {
+            2 * k
+        } else {
+            2 * k - 1
+        }
+    }
+
     fn tick(&mut self) {
         self.cycles += 1;
         self.cop0.tick_random();

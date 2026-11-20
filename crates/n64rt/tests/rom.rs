@@ -69,6 +69,22 @@ fn rom_submits_gfx_and_audio_tasks_with_known_ucode() {
 
 #[test]
 #[ignore]
+fn idle_skipping_changes_nothing() {
+    let mut a = machine();
+    let mut b = machine();
+    b.idle_skip = false;
+    // Through the title screen (frame 1000).
+    for _ in 0..1000 {
+        a.run_frame(NO_PADS);
+        b.run_frame(NO_PADS);
+    }
+    assert!(a.idle_skipped > 0, "the skip never fired");
+    assert_eq!(b.idle_skipped, 0);
+    assert_eq!(a.ram_hash(), b.ram_hash());
+}
+
+#[test]
+#[ignore]
 fn wrong_boot_chip_is_refused() {
     let path = std::env::var("CF_ROM").expect("set CF_ROM");
     let mut bytes = std::fs::read(path).unwrap();
