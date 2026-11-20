@@ -1,0 +1,9 @@
+[package]
+name = "vr4300"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "NEC VR4300 (N64 CPU, MIPS III) instruction decoding and disassembly"
+
+[dependencies]
