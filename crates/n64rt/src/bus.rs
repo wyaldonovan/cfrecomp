@@ -1,0 +1,376 @@
+//! The N64's physical memory map, as the CPU sees it.
+
+use cfinterp::Bus;
+use n64rom::Rom;
+use std::collections::HashSet;
+
+pub use crate::ai::*;
+pub use crate::dp::*;
+pub use crate::mi::*;
+pub use crate::pif::*;
+pub use crate::pi::*;
+pub use crate::si::*;
+pub use crate::sp::*;
+pub use crate::vi::*;
+
+/// RDRAM the game sees (no Expansion Pak).
+pub const RDRAM_SIZE: usize = 4 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Event {
+    PiDone,
+    SiDone,
+    AiDone,
+    SpDone,
+    DpDone,
+}
+
+#[derive(Clone)]
+pub struct N64Bus {
+    pub rdram: Vec<u8>,
+    pub dmem: [u8; 0x1000],
+    pub imem: [u8; 0x1000],
+    pub mi: Mi,
+    pub vi: Vi,
+    pub pi: Pi,
+    pub si: Si,
+    pub ai: Ai,
+    pub sp: Sp,
+    pub dp: Dp,
+    pub pif: Pif,
+    pub rom: std::sync::Arc<Vec<u8>>,
+    /// Emulated time: the CPU's cycle count, set by the machine each step.
+    pub now: u64,
+    events: Vec<(u64, u64, Event)>,
+    seq: u64,
+    pub unmapped: u32,
+    logged: HashSet<u32>,
+}
+
+impl N64Bus {
+    pub fn new(rom: Rom) -> N64Bus {
+        N64Bus {
+            rdram: vec![0; 8 * 1024 * 1024],
+            dmem: [0; 0x1000],
+            imem: [0; 0x1000],
+            mi: Mi::default(),
+            vi: Vi::default(),
+            pi: Pi::default(),
+            si: Si::default(),
+            ai: Ai::default(),
+            sp: Sp::default(),
+            dp: Dp::default(),
+            pif: Pif::default(),
+            rom: std::sync::Arc::new(rom.bytes().to_vec()),
+            now: 0,
+            events: Vec::new(),
+            seq: 0,
+            unmapped: 0,
+            logged: HashSet::new(),
+        }
+    }
+
+    /// Raises an MI interrupt source (`MI_INTR_*`).
+    pub fn raise(&mut self, bit: u32) {
+        self.mi.intr |= bit;
+    }
+
+    pub fn lower(&mut self, bit: u32) {
+        self.mi.intr &= !bit;
+    }
+
+    pub fn schedule(&mut self, after: u64, e: Event) {
+        self.seq += 1;
+        self.events.push((self.now + after, self.seq, e));
+    }
+
+    /// Runs every event due at or before `now`, in time order.
+    pub fn run_events(&mut self) {
+        loop {
+            let Some((i, _)) = self
+                .events
+                .iter()
+                .enumerate()
+                .filter(|(_, (t, _, _))| *t <= self.now)
+                .min_by_key(|(_, (t, s, _))| (*t, *s))
+            else {
+                return;
+            };
+            let (_, _, e) = self.events.swap_remove(i);
+            self.handle(e);
+        }
+    }
+
+    /// When the next event is due, if any.
+    pub fn next_event(&self) -> Option<u64> {
+        self.events.iter().map(|(t, _, _)| *t).min()
+    }
+
+    fn handle(&mut self, e: Event) {
+        match e {
+            Event::PiDone => {
+                self.pi.busy = false;
+                self.raise(MI_INTR_PI);
+            }
+            Event::SiDone => {
+                self.si.busy = false;
+                self.raise(MI_INTR_SI);
+            }
+            Event::AiDone => {
+                self.ai.queue.pop_front();
+                if let Some(&(_, len)) = self.ai.queue.front() {
+                    let d = self.ai.duration(len);
+                    self.schedule(d, Event::AiDone);
+                    self.raise(MI_INTR_AI);
+                }
+            }
+            Event::SpDone => {
+                self.sp.status |= SP_STATUS_HALT | SP_STATUS_BROKE;
+                if self.sp.status & SP_STATUS_INTR_BREAK != 0 {
+                    self.raise(MI_INTR_SP);
+                }
+            }
+            Event::DpDone => self.raise(MI_INTR_DP),
+        }
+    }
+
+    fn note_unmapped(&mut self, pa: u32, what: &str) {
+        self.unmapped += 1;
+        if self.logged.insert(pa) {
+            eprintln!("n64rt: unmapped {what} at {pa:08X}");
+        }
+    }
+
+    fn io_read32(&mut self, pa: u32) -> u32 {
+        match pa {
+            0x03F0_0000..=0x03FF_FFFF => 0, // RDRAM registers
+            0x0400_0000..=0x0400_0FFF => be32(&self.dmem, (pa & 0xFFF) as usize),
+            0x0400_1000..=0x0400_1FFF => be32(&self.imem, (pa & 0xFFF) as usize),
+            0x0404_0000..=0x0404_001F => self.sp.read(pa),
+            0x0408_0000 => self.sp.pc,
+            0x0410_0000..=0x0410_001F => self.dp.read(pa),
+            0x0430_0000..=0x0430_000F => self.mi.read(pa),
+            0x0440_0000..=0x0440_0037 => self.vi.read(pa, self.now),
+            0x0450_0000..=0x0450_0017 => self.ai.read(pa, self.now),
+            0x0460_0000..=0x0460_0033 => self.pi.read(pa),
+            0x0470_0000..=0x0470_001F => match pa & 0x1F {
+                0x00 => 0x0E,
+                0x04 => 0x40,
+                0x0C => 0x14,
+                0x10 => 0x0006_3634,
+                _ => 0,
+            },
+            0x0480_0000..=0x0480_001B => self.si.read(pa, &self.mi),
+            0x1000_0000..=0x1FBF_FFFF => {
+                let off = (pa - 0x1000_0000) as usize;
+                if off + 4 <= self.rom.len() {
+                    be32(&self.rom, off)
+                } else {
+                    0
+                }
+            }
+            0x1FC0_07C0..=0x1FC0_07FF => be32(&self.pif.ram, (pa - 0x1FC0_07C0) as usize),
+            _ => {
+                self.note_unmapped(pa, "read");
+                0
+            }
+        }
+    }
+
+    fn io_write32(&mut self, pa: u32, v: u32) {
+        match pa {
+            0x03F0_0000..=0x03FF_FFFF => {}
+            0x0400_0000..=0x0400_0FFF => put32(&mut self.dmem, (pa & 0xFFF) as usize, v),
+            0x0400_1000..=0x0400_1FFF => put32(&mut self.imem, (pa & 0xFFF) as usize, v),
+            0x0404_0000..=0x0404_001F => {
+                let (bit_set, bit_clear) = self.sp.write(pa, v, &mut self.rdram, &mut self.dmem, &mut self.imem);
+                if bit_set {
+                    self.raise(MI_INTR_SP);
+                }
+                if bit_clear {
+                    self.lower(MI_INTR_SP);
+                }
+            }
+            0x0408_0000 => self.sp.pc = v & 0xFFC,
+            0x0410_0000..=0x0410_001F => self.dp.write(pa, v),
+            0x0430_0000..=0x0430_000F => self.mi.write(pa, v),
+            0x0440_0000..=0x0440_0037 => {
+                if self.vi.write(pa, v) {
+                    self.lower(MI_INTR_VI);
+                }
+            }
+            0x0450_0000..=0x0450_0017 => self.ai_write(pa, v),
+            0x0460_0000..=0x0460_0033 => self.pi_write(pa, v),
+            0x0470_0000..=0x0470_001F => {}
+            0x0480_0000..=0x0480_001B => self.si_write(pa, v),
+            0x1000_0000..=0x1FBF_FFFF => {}
+            0x1FC0_07C0..=0x1FC0_07FF => put32(&mut self.pif.ram, (pa - 0x1FC0_07C0) as usize, v),
+            _ => self.note_unmapped(pa, "write"),
+        }
+    }
+
+    fn ai_write(&mut self, pa: u32, v: u32) {
+        match pa & 0x1F {
+            0x00 => self.ai.dram_addr = v & 0x00FF_FFF8,
+            0x04 => {
+                let len = v & 0x3_FFF8;
+                if len == 0 || self.ai.queue.len() >= 2 {
+                    return;
+                }
+                let addr = self.ai.dram_addr as usize;
+                self.ai.capture(&self.rdram, addr, len as usize);
+                self.ai.queue.push_back((self.ai.dram_addr, len));
+                if self.ai.queue.len() == 1 {
+                    let d = self.ai.duration(len);
+                    self.schedule(d, Event::AiDone);
+                    self.raise(MI_INTR_AI);
+                }
+            }
+            0x08 => self.ai.control = v & 1,
+            0x0C => self.lower(MI_INTR_AI),
+            0x10 => self.ai.dacrate = v & 0x3FFF,
+            0x14 => self.ai.bitrate = v & 0xF,
+            _ => {}
+        }
+    }
+
+    fn pi_write(&mut self, pa: u32, v: u32) {
+        match pa & 0x3F {
+            0x00 => self.pi.dram_addr = v & 0x00FF_FFFE,
+            0x04 => self.pi.cart_addr = v & !1,
+            0x08 => {
+                // RDRAM -> cartridge: nothing to write to; finish like a read.
+                self.pi.busy = true;
+                let n = (v & 0x00FF_FFFF) as u64 + 1;
+                self.schedule(n / 2 + 100, Event::PiDone);
+            }
+            0x0C => {
+                let n = (v & 0x00FF_FFFF) as usize + 1;
+                let dram = self.pi.dram_addr as usize;
+                let cart = self.pi.cart_addr;
+                for i in 0..n {
+                    let src = cart.wrapping_add(i as u32);
+                    let b = if (0x1000_0000..0x1FC0_0000).contains(&src) {
+                        self.rom.get((src - 0x1000_0000) as usize).copied().unwrap_or(0)
+                    } else {
+                        0
+                    };
+                    if let Some(d) = self.rdram.get_mut((dram + i) & 0x7F_FFFF) {
+                        *d = b;
+                    }
+                }
+                self.pi.dram_addr = self.pi.dram_addr.wrapping_add(n as u32);
+                self.pi.cart_addr = self.pi.cart_addr.wrapping_add(n as u32);
+                self.pi.busy = true;
+                self.schedule(n as u64 / 2 + 100, Event::PiDone);
+            }
+            0x10 => {
+                if v & 2 != 0 {
+                    self.lower(MI_INTR_PI);
+                }
+                if v & 1 != 0 {
+                    self.pi.busy = false;
+                }
+            }
+            off => self.pi.timing[((off - 0x14) / 4) as usize] = v,
+        }
+    }
+
+    fn si_write(&mut self, pa: u32, v: u32) {
+        match pa & 0x1F {
+            0x00 => self.si.dram_addr = v & 0x00FF_FFF8,
+            0x04 => {
+                // PIF RAM -> RDRAM
+                let d = self.si.dram_addr as usize;
+                self.rdram[d..d + 64].copy_from_slice(&self.pif.ram);
+                self.si.busy = true;
+                self.schedule(SI_DMA_CYCLES, Event::SiDone);
+            }
+            0x10 => {
+                // RDRAM -> PIF RAM, then the PIF answers the commands.
+                let d = self.si.dram_addr as usize;
+                self.pif.ram.copy_from_slice(&self.rdram[d..d + 64]);
+                self.pif.run();
+                self.si.busy = true;
+                self.schedule(SI_DMA_CYCLES, Event::SiDone);
+            }
+            0x18 => self.lower(MI_INTR_SI),
+            _ => {}
+        }
+    }
+
+    fn is_rdram(pa: u32) -> bool {
+        (pa as usize) < RDRAM_SIZE
+    }
+}
+
+fn be32(m: &[u8], a: usize) -> u32 {
+    u32::from_be_bytes(m[a..a + 4].try_into().unwrap())
+}
+
+fn put32(m: &mut [u8], a: usize, v: u32) {
+    m[a..a + 4].copy_from_slice(&v.to_be_bytes());
+}
+
+impl Bus for N64Bus {
+    fn read8(&mut self, pa: u32) -> u8 {
+        if Self::is_rdram(pa) {
+            return self.rdram[pa as usize];
+        }
+        (self.io_read32(pa & !3) >> (8 * (3 - (pa & 3)))) as u8
+    }
+
+    fn read16(&mut self, pa: u32) -> u16 {
+        if Self::is_rdram(pa) {
+            let a = pa as usize;
+            return u16::from_be_bytes([self.rdram[a], self.rdram[a + 1]]);
+        }
+        (self.io_read32(pa & !3) >> (8 * (2 - (pa & 2)))) as u16
+    }
+
+    fn read32(&mut self, pa: u32) -> u32 {
+        if Self::is_rdram(pa) {
+            return be32(&self.rdram, pa as usize);
+        }
+        self.io_read32(pa)
+    }
+
+    fn read64(&mut self, pa: u32) -> u64 {
+        ((self.read32(pa) as u64) << 32) | self.read32(pa + 4) as u64
+    }
+
+    fn write8(&mut self, pa: u32, v: u8) {
+        if Self::is_rdram(pa) {
+            self.rdram[pa as usize] = v;
+            return;
+        }
+        // A sub-word write reaches the whole register, with the data in its lane.
+        self.io_write32(pa & !3, (v as u32) << (8 * (3 - (pa & 3))));
+    }
+
+    fn write16(&mut self, pa: u32, v: u16) {
+        if Self::is_rdram(pa) {
+            let a = pa as usize;
+            self.rdram[a..a + 2].copy_from_slice(&v.to_be_bytes());
+            return;
+        }
+        self.io_write32(pa & !3, (v as u32) << (8 * (2 - (pa & 2))));
+    }
+
+    fn write32(&mut self, pa: u32, v: u32) {
+        if Self::is_rdram(pa) {
+            put32(&mut self.rdram, pa as usize, v);
+            return;
+        }
+        self.io_write32(pa, v);
+    }
+
+    fn write64(&mut self, pa: u32, v: u64) {
+        self.write32(pa, (v >> 32) as u32);
+        self.write32(pa + 4, v as u32);
+    }
+
+    fn interrupt_pending(&self) -> bool {
+        self.mi.intr & self.mi.mask != 0
+    }
+}

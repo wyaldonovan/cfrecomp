@@ -1,0 +1,9 @@
+[package]
+name = "n64types"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Types shared by the N64 runtime, the RSP replacements and the renderer"
+
+[dependencies]

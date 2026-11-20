@@ -1,0 +1,12 @@
+[package]
+name = "n64rt"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "N64 runtime: memory map, RCP devices, boot, frame loop"
+
+[dependencies]
+n64types = { path = "../n64types" }
+n64rom = { path = "../n64rom" }
+cfinterp = { path = "../cfinterp" }
