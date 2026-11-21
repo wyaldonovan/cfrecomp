@@ -22,6 +22,50 @@ const MAX_TEXTURES: usize = 1024;
 /// The size the VI shows: the game draws 320x240.
 pub const NATIVE: (u32, u32) = (320, 240);
 
+/// Most internal resolution the renderer uses: 8x is 2560x1920.
+pub const MAX_SCALE: u32 = 8;
+
+/// How textures are sampled.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Filter {
+    /// The game's own choice per texture.
+    #[default]
+    Game,
+    /// Always nearest texel: hard edges at any resolution.
+    Sharp,
+    /// Always bilinear.
+    Smooth,
+}
+
+/// Where the picture goes in a window: x, y, width, height. 4:3 and centred
+/// unless `stretch`; `None` when nothing fits (a minimised or sliver window).
+pub fn viewport(window: (u32, u32), stretch: bool) -> Option<(u32, u32, u32, u32)> {
+    let (w, h) = window;
+    let (vw, vh) = if stretch {
+        (w, h)
+    } else if w as u64 * 3 > h as u64 * 4 {
+        ((h as u64 * 4 / 3) as u32, h)
+    } else {
+        (w, (w as u64 * 3 / 4) as u32)
+    };
+    if vw == 0 || vh == 0 {
+        return None;
+    }
+    Some(((w - vw) / 2, (h - vh) / 2, vw, vh))
+}
+
+/// The internal scale: `fixed` (clamped to 1..=8), or with `None` the
+/// smallest scale whose picture covers the window's 4:3 viewport.
+pub fn internal_scale(fixed: Option<u32>, window: (u32, u32)) -> u32 {
+    match fixed {
+        Some(k) => k.clamp(1, MAX_SCALE),
+        None => match viewport(window, false) {
+            None => 1,
+            Some((_, _, vw, vh)) => vw.div_ceil(NATIVE.0).max(vh.div_ceil(NATIVE.1)).clamp(1, MAX_SCALE),
+        },
+    }
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct Vert {
@@ -83,6 +127,8 @@ pub struct Renderer {
     blit_buf: wgpu::Buffer,
     fb_tex: Option<(wgpu::Texture, wgpu::TextureView, u32, u32)>,
     frame_no: u64,
+    filter: Filter,
+    stretch: bool,
 }
 
 fn sampler_flags(t: &TextureRef, linear: bool) -> u8 {
@@ -212,6 +258,8 @@ impl Renderer {
             blit_buf,
             fb_tex: None,
             frame_no: 0,
+            filter: Filter::Game,
+            stretch: false,
         };
         r.white = Some(r.upload_bind(&[255, 255, 255, 255], 1, 1, 0));
         r
@@ -219,6 +267,16 @@ impl Renderer {
 
     pub fn scale(&self) -> u32 {
         self.scale
+    }
+
+    /// Overrides the game's texture filtering.
+    pub fn set_filter(&mut self, f: Filter) {
+        self.filter = f;
+    }
+
+    /// Fills the whole output instead of a centred 4:3 picture.
+    pub fn set_stretch(&mut self, stretch: bool) {
+        self.stretch = stretch;
     }
 
     /// Changes the internal resolution; render targets are rebuilt.
@@ -494,7 +552,12 @@ impl Renderer {
             DrawCmd::FillRect { .. } => None,
             _ => state.tex.as_ref(),
         };
-        let tex_key = tex.map(|t| self.texture(t, m.linear));
+        let linear = match self.filter {
+            Filter::Game => m.linear,
+            Filter::Sharp => false,
+            Filter::Smooth => true,
+        };
+        let tex_key = tex.map(|t| self.texture(t, linear));
         let first = verts.len() as u32;
         let t = &self.targets[ti];
         let prim_z = if m.z_prim { ((state.prim >> 16) & 0x7FFF) as f32 / 32767.0 } else { 0.0 };
@@ -683,11 +746,7 @@ impl Renderer {
         });
         drop(clear);
         let Some((view, rect)) = src else { return };
-        let (w, h) = out_size;
-        if w == 0 || h == 0 {
-            return;
-        }
-        let (vw, vh) = if w * 3 > h * 4 { (h * 4 / 3, h) } else { (w, w * 3 / 4) };
+        let Some((vx, vy, vw, vh)) = viewport(out_size, self.stretch) else { return };
         self.blit_pipeline(out_format);
         self.queue.write_buffer(&self.blit_buf, 0, bytemuck::cast_slice(&rect));
         let bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -710,7 +769,7 @@ impl Renderer {
             timestamp_writes: None,
             occlusion_query_set: None,
         });
-        pass.set_viewport(((w - vw) / 2) as f32, ((h - vh) / 2) as f32, vw as f32, vh as f32, 0.0, 1.0);
+        pass.set_viewport(vx as f32, vy as f32, vw as f32, vh as f32, 0.0, 1.0);
         pass.set_pipeline(&self.blit_pipelines[&out_format]);
         pass.set_bind_group(0, &bind, &[]);
         pass.draw(0..3, 0..1);
@@ -770,6 +829,12 @@ pub struct Headless {
 
 impl Headless {
     pub fn new(scale: u32) -> Result<Headless, String> {
+        let scale = scale.max(1);
+        Headless::with_output(scale, (NATIVE.0 * scale, NATIVE.1 * scale))
+    }
+
+    /// Renders at `scale` and presents into an output of `size`.
+    pub fn with_output(scale: u32, size: (u32, u32)) -> Result<Headless, String> {
         let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::HighPerformance,
@@ -780,7 +845,6 @@ impl Headless {
         let (device, queue) =
             pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).map_err(|e| format!("no GPU device: {e}"))?;
         let scale = scale.max(1);
-        let size = (NATIVE.0 * scale, NATIVE.1 * scale);
         let out = device.create_texture(&texture_desc(
             "headless output",
             size.0,

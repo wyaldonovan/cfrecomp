@@ -3,6 +3,7 @@
 
 use crate::audio::AudioOut;
 use crate::input::{pads_from, present_from, GamepadState, Key, KeyState};
+use crate::settings::{Aspect, Settings, Video, WindowMode};
 use n64rt::{Executor, Machine};
 use n64types::buttons;
 use render::Renderer;
@@ -12,7 +13,7 @@ use winit::application::ApplicationHandler;
 use winit::event::{ElementState, KeyEvent, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
-use winit::window::{Window, WindowId};
+use winit::window::{Fullscreen, Window, WindowId};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SurfaceAction {
@@ -32,7 +33,19 @@ pub fn surface_action(w: u32, h: u32) -> SurfaceAction {
 const FRAME: Duration = Duration::from_nanos(16_683_333); // 59.94 Hz
 
 pub struct Options {
-    pub scale: u32,
+    pub settings: Settings,
+    /// `--scale`: this run only, over the settings file.
+    pub scale_override: Option<u32>,
+}
+
+/// Fifo (always supported) with vsync; without it the lowest-latency mode
+/// the surface offers.
+pub fn choose_present_mode(vsync: bool, modes: &[wgpu::PresentMode]) -> wgpu::PresentMode {
+    use wgpu::PresentMode::*;
+    if vsync {
+        return Fifo;
+    }
+    [Immediate, Mailbox].into_iter().find(|m| modes.contains(m)).unwrap_or(Fifo)
 }
 
 fn key_for(code: KeyCode) -> Option<Key> {
@@ -100,13 +113,15 @@ struct Gpu {
     device: wgpu::Device,
     queue: wgpu::Queue,
     config: wgpu::SurfaceConfiguration,
+    present_modes: Vec<wgpu::PresentMode>,
     renderer: Renderer,
 }
 
 struct App {
     machine: Machine,
     exec: Box<dyn Executor>,
-    scale: u32,
+    settings: Settings,
+    scale_override: Option<u32>,
     window: Option<Arc<Window>>,
     gpu: Option<Gpu>,
     keys: KeyState,
@@ -129,6 +144,7 @@ impl App {
         let (device, queue) =
             pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).map_err(|e| format!("no GPU device: {e}"))?;
         let caps = surface.get_capabilities(&adapter);
+        let present_modes = caps.present_modes.clone();
         // A non-sRGB format: the game's colors are already display values.
         let format = caps.formats.iter().copied().find(|f| !f.is_srgb()).unwrap_or(caps.formats[0]);
         let size = window.inner_size();
@@ -137,7 +153,7 @@ impl App {
             format,
             width: size.width.max(1),
             height: size.height.max(1),
-            present_mode: wgpu::PresentMode::Fifo,
+            present_mode: choose_present_mode(self.settings.video.vsync, &present_modes),
             desired_maximum_frame_latency: 2,
             alpha_mode: caps.alpha_modes[0],
             view_formats: vec![],
@@ -145,8 +161,55 @@ impl App {
         if surface_action(size.width, size.height) == SurfaceAction::Draw {
             surface.configure(&device, &config);
         }
-        let renderer = Renderer::new(&device, &queue, self.scale);
-        Ok(Gpu { surface, device, queue, config, renderer })
+        let renderer = Renderer::new(&device, &queue, 2);
+        Ok(Gpu { surface, device, queue, config, present_modes, renderer })
+    }
+
+    /// The internal scale for the current window size.
+    fn scale_now(&self, size: (u32, u32)) -> u32 {
+        render::internal_scale(self.scale_override.or(self.settings.video.scale.fixed()), size)
+    }
+
+    /// Applies video settings at once: scale, aspect, filter, present mode
+    /// and window mode.
+    fn apply_video(&mut self, v: &Video) {
+        self.settings.video = v.clone();
+        if let Some(window) = &self.window {
+            let want = match v.window {
+                WindowMode::Windowed => None,
+                WindowMode::Borderless => Some(Fullscreen::Borderless(None)),
+                WindowMode::Fullscreen => {
+                    let monitor = window.current_monitor();
+                    let mode = monitor.as_ref().and_then(|m| {
+                        let size = m.size();
+                        let rate = m.refresh_rate_millihertz();
+                        m.video_modes()
+                            .filter(|vm| vm.size() == size)
+                            .max_by_key(|vm| (Some(vm.refresh_rate_millihertz()) == rate, vm.bit_depth(), vm.refresh_rate_millihertz()))
+                    });
+                    Some(match mode {
+                        Some(vm) => Fullscreen::Exclusive(vm),
+                        None => Fullscreen::Borderless(None),
+                    })
+                }
+            };
+            if window.fullscreen() != want {
+                window.set_fullscreen(want);
+            }
+        }
+        let size = self.gpu.as_ref().map(|g| (g.config.width, g.config.height)).unwrap_or((0, 0));
+        let scale = self.scale_now(size);
+        let Some(gpu) = self.gpu.as_mut() else { return };
+        gpu.renderer.set_scale(scale);
+        gpu.renderer.set_stretch(v.aspect == Aspect::Stretch);
+        gpu.renderer.set_filter(v.filter.into());
+        let mode = choose_present_mode(v.vsync, &gpu.present_modes);
+        if gpu.config.present_mode != mode {
+            gpu.config.present_mode = mode;
+            if surface_action(gpu.config.width, gpu.config.height) == SurfaceAction::Draw {
+                gpu.surface.configure(&gpu.device, &gpu.config);
+            }
+        }
     }
 
     fn gamepads(&mut self) -> Vec<GamepadState> {
@@ -208,6 +271,8 @@ impl ApplicationHandler for App {
             }
         }
         self.window = Some(window);
+        let video = self.settings.video.clone();
+        self.apply_video(&video);
         self.next_frame = Instant::now();
     }
 
@@ -215,11 +280,13 @@ impl ApplicationHandler for App {
         match event {
             WindowEvent::CloseRequested => el.exit(),
             WindowEvent::Resized(size) => {
+                let scale = self.scale_now((size.width, size.height));
                 if let Some(gpu) = self.gpu.as_mut() {
                     gpu.config.width = size.width;
                     gpu.config.height = size.height;
                     if surface_action(size.width, size.height) == SurfaceAction::Draw {
                         gpu.surface.configure(&gpu.device, &gpu.config);
+                        gpu.renderer.set_scale(scale);
                     }
                 }
             }
@@ -262,7 +329,8 @@ pub fn run(machine: Machine, exec: Box<dyn Executor>, opts: Options) -> Result<(
     let mut app = App {
         machine,
         exec,
-        scale: opts.scale,
+        settings: opts.settings,
+        scale_override: opts.scale_override,
         window: None,
         gpu: None,
         keys: KeyState::default(),

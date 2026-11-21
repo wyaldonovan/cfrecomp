@@ -199,3 +199,23 @@ impl Settings {
         std::fs::rename(&tmp, path)
     }
 }
+
+impl From<Filter> for render::Filter {
+    fn from(f: Filter) -> render::Filter {
+        match f {
+            Filter::Game => render::Filter::Game,
+            Filter::Sharp => render::Filter::Sharp,
+            Filter::Smooth => render::Filter::Smooth,
+        }
+    }
+}
+
+impl Scale {
+    /// The fixed scale, or `None` to match the window.
+    pub fn fixed(self) -> Option<u32> {
+        match self {
+            Scale::Fixed(k) => Some(k),
+            Scale::MatchWindow => None,
+        }
+    }
+}

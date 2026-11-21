@@ -181,3 +181,65 @@ fn an_upside_down_fill_draws_nothing() {
         }
     }
 }
+
+#[test]
+fn viewport_cases() {
+    use render::viewport;
+    assert_eq!(viewport((1280, 720), false), Some((160, 0, 960, 720)));
+    assert_eq!(viewport((800, 1000), false), Some((0, 200, 800, 600)));
+    assert_eq!(viewport((640, 480), false), Some((0, 0, 640, 480)));
+    assert_eq!(viewport((1280, 720), true), Some((0, 0, 1280, 720)));
+    assert_eq!(viewport((0, 0), false), None);
+    assert_eq!(viewport((0, 720), false), None);
+    assert_eq!(viewport((1, 4000), false), None, "4:3 height rounds to 0");
+    assert_eq!(viewport((0, 720), true), None);
+}
+
+#[test]
+fn match_window_scale() {
+    use render::internal_scale;
+    assert_eq!(internal_scale(None, (960, 720)), 3);
+    assert_eq!(internal_scale(None, (1280, 720)), 3, "covers the 960x720 picture");
+    assert_eq!(internal_scale(None, (1920, 1080)), 5, "1440x1080 needs 4.5");
+    assert_eq!(internal_scale(None, (3840, 2160)), 8, "9 is capped at 8");
+    assert_eq!(internal_scale(None, (100, 100)), 1);
+    assert_eq!(internal_scale(None, (0, 0)), 1, "a minimised window");
+    assert_eq!(internal_scale(Some(4), (100, 100)), 4);
+    assert_eq!(internal_scale(Some(0), (100, 100)), 1);
+    assert_eq!(internal_scale(Some(99), (100, 100)), 8);
+}
+
+/// Two texels stretched over 8 output pixels per row with the game's
+/// bilinear filter: smooth by default, hard-edged with `Filter::Sharp`.
+fn filtered_row(filter: render::Filter) -> std::collections::HashSet<[u8; 4]> {
+    let mut st = state(ONE_CYCLE | (2 << 12), combine_d(1));
+    st.tex = Some(texture_2x2());
+    let r = DrawCmd::TexRect { x0: 10.0, y0: 20.0, x1: 14.0, y1: 21.0, s: 0.0, t: 0.0, dsdx: 0.5, dtdy: 0.5, flip: false, state: st };
+    let mut h = render::Headless::new(4).unwrap();
+    h.renderer.set_filter(filter);
+    h.frame(&[list(vec![cimg(0x10_0000), r])], &vi(0x10_0000), &[]);
+    let img = h.capture();
+    (40..56).map(|x| px(&img, x, 81)).collect()
+}
+
+#[test]
+fn sharp_filter_overrides_a_linear_texture() {
+    assert!(filtered_row(render::Filter::Game).len() > 2, "the game asks for bilinear here");
+    let sharp = filtered_row(render::Filter::Sharp);
+    assert_eq!(sharp.len(), 2, "hard texel edges: {sharp:?}");
+}
+
+#[test]
+fn stretch_fills_the_window() {
+    // A 4:3 picture in a 2:1 output: bars by default, none when stretched.
+    let l = list(vec![cimg(0x10_0000), fill(0xF801_F801, 0, 0, 319, 239)]);
+    let mut h = render::Headless::with_output(1, (640, 240)).unwrap();
+    h.frame(&[l.clone()], &vi(0x10_0000), &[]);
+    let img = h.capture();
+    assert_eq!(px(&img, 5, 100), [0, 0, 0, 255], "bar");
+    assert_eq!(px(&img, 320, 100), [255, 0, 0, 255]);
+    h.renderer.set_stretch(true);
+    h.frame(&[l], &vi(0x10_0000), &[]);
+    let img = h.capture();
+    assert_eq!(px(&img, 5, 100), [255, 0, 0, 255], "stretched");
+}

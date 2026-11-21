@@ -71,3 +71,14 @@ fn wav_header_and_data() {
     assert_eq!(u16::from_le_bytes(bytes[22..24].try_into().unwrap()), 2, "stereo");
     assert_eq!(&bytes[44..52], &[1, 0, 0xFF, 0xFF, 2, 0, 0xFE, 0xFF]);
 }
+
+#[test]
+fn present_mode_falls_back() {
+    use cfgame::window::choose_present_mode;
+    use wgpu::PresentMode::*;
+    assert_eq!(choose_present_mode(true, &[Fifo, Immediate, Mailbox]), Fifo);
+    assert_eq!(choose_present_mode(false, &[Fifo, Immediate, Mailbox]), Immediate);
+    assert_eq!(choose_present_mode(false, &[Fifo, Mailbox]), Mailbox);
+    assert_eq!(choose_present_mode(false, &[Fifo]), Fifo);
+    assert_eq!(choose_present_mode(true, &[]), Fifo, "Fifo is always supported");
+}

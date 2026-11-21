@@ -26,7 +26,8 @@ struct Args {
     wav: Option<String>,
     /// (first frame, last frame, buttons) held on controller 1.
     presses: Vec<(u64, u64, u16)>,
-    scale: u32,
+    /// `--scale`: headless render scale, or a one-run override in the window.
+    scale: Option<u32>,
     engine: Engine,
     script: Option<Script>,
     shots: Option<String>,
@@ -48,7 +49,7 @@ fn parse_args() -> Result<Args, String> {
         shot_every: None,
         wav: None,
         presses: Vec::new(),
-        scale: 2,
+        scale: None,
         engine: Engine::Recompiled,
         script: None,
         shots: None,
@@ -71,7 +72,13 @@ fn parse_args() -> Result<Args, String> {
                 a.script = Some(Script::parse(&text).map_err(|e| format!("{path}: {e}"))?);
             }
             "--shots" => a.shots = Some(val()?),
-            "--scale" => a.scale = val()?.parse().map_err(|e| format!("--scale: {e}"))?,
+            "--scale" => {
+                let k: u32 = val()?.parse().map_err(|e| format!("--scale: {e}"))?;
+                if !(1..=render::MAX_SCALE).contains(&k) {
+                    return Err(format!("--scale must be 1 to {}", render::MAX_SCALE));
+                }
+                a.scale = Some(k);
+            }
             "--press" => {
                 let v = val()?;
                 let (range, bits) = v.split_once(':').ok_or("--press wants from-to:hexbits")?;
@@ -147,7 +154,11 @@ fn main() -> ExitCode {
     };
     let compile_secs = compile_started.elapsed().as_secs_f64();
     if !args.headless {
-        return match window::run(m, exec, window::Options { scale: args.scale }) {
+        let (settings, notices) = cfgame::settings::Settings::load(&cfgame::settings::settings_path());
+        for n in &notices {
+            eprintln!("cfgame: settings: {n}");
+        }
+        return match window::run(m, exec, window::Options { settings, scale_override: args.scale }) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
                 eprintln!("cfgame: {e}");
@@ -165,7 +176,7 @@ fn main() -> ExitCode {
         }
     }
     let mut gpu = if args.shot.is_some() || args.shots.is_some() {
-        match render::Headless::new(args.scale) {
+        match render::Headless::new(args.scale.unwrap_or(2)) {
             Ok(h) => Some(h),
             Err(e) => {
                 eprintln!("cfgame: screenshots need a GPU: {e}");
