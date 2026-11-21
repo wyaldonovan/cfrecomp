@@ -310,3 +310,30 @@ fn a_controller_plugged_back_in_answers_again() {
     assert_eq!(b.rdram[0x3001] & 0xC0, 0, "plugged in: answered");
     assert_eq!(&b.rdram[0x3003..0x3005], &[0x80, 0x00]);
 }
+
+/// AI_LEN counts down as the buffer plays: libultra reads it to decide how
+/// much sound to make next, and a length that never fell made the game
+/// make 0.5% too little (the speakers slowly ran dry).
+#[test]
+fn ai_len_counts_down_as_the_buffer_plays() {
+    let mut b = bus();
+    b.write32(AI_DACRATE, 48_681_812 / 32_000 - 1);
+    b.now = 0;
+    b.write32(AI_DRAM_ADDR, 0x5000);
+    b.write32(AI_LEN, 0x1000);
+    b.write32(AI_DRAM_ADDR, 0x6000);
+    b.write32(AI_LEN, 0x800);
+    assert_eq!(b.read32(AI_LEN), 0x1000, "nothing played yet");
+    let d = b.ai.duration(0x1000);
+    b.now = d / 2;
+    let half = b.read32(AI_LEN) as i64;
+    assert!((half - 0x800).abs() <= 8, "half way: {half:#x}");
+    assert_eq!(half % 8, 0, "whole 8-byte steps");
+    // The first buffer ends; the second starts counting from its full length.
+    b.now = d;
+    b.run_events();
+    assert_eq!(b.read32(AI_LEN), 0x800);
+    b.now = d + b.ai.duration(0x800) / 4;
+    let quarter = b.read32(AI_LEN) as i64;
+    assert!((quarter - 0x600).abs() <= 8, "a quarter into the second: {quarter:#x}");
+}

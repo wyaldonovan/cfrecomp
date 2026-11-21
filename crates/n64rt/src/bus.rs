@@ -124,6 +124,7 @@ impl N64Bus {
         for v in [self.si.dram_addr, self.si.busy as u32] {
             u(v as u64);
         }
+        u(self.ai.started);
         for v in [self.ai.dram_addr, self.ai.control, self.ai.dacrate, self.ai.bitrate, self.ai.queue.len() as u32] {
             u(v as u64);
         }
@@ -248,6 +249,7 @@ impl N64Bus {
             Event::AiDone => {
                 self.ai.queue.pop_front();
                 if let Some(&(_, len)) = self.ai.queue.front() {
+                    self.ai.started = due;
                     let d = self.ai.duration(len);
                     self.schedule_at(due + d, Event::AiDone);
                     self.raise(MI_INTR_AI);
@@ -370,6 +372,7 @@ impl N64Bus {
                 self.ai.capture(&self.rdram, addr, len as usize);
                 self.ai.queue.push_back((self.ai.dram_addr, len));
                 if self.ai.queue.len() == 1 {
+                    self.ai.started = self.now;
                     let d = self.ai.duration(len);
                     self.schedule(d, Event::AiDone);
                     self.raise(MI_INTR_AI);

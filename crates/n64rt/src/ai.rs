@@ -21,6 +21,8 @@ pub struct Ai {
     pub bitrate: u32,
     /// (address, length) of the playing buffer and the one queued after it.
     pub queue: VecDeque<(u32, u32)>,
+    /// The cycle the playing buffer started.
+    pub started: u64,
     out: Vec<i16>,
 }
 
@@ -48,9 +50,16 @@ impl Ai {
         std::mem::take(&mut self.out)
     }
 
-    pub fn read(&self, pa: u32, _now: u64) -> u32 {
+    /// Bytes of the playing buffer not yet played, in whole 8-byte steps.
+    fn remaining(&self, now: u64) -> u32 {
+        let Some(&(_, len)) = self.queue.front() else { return 0 };
+        let played = now.saturating_sub(self.started) * self.sample_rate().max(1) as u64 / CPU_HZ * 4;
+        (len as u64).saturating_sub(played) as u32 & !7
+    }
+
+    pub fn read(&self, pa: u32, now: u64) -> u32 {
         match pa & 0x1F {
-            0x04 => self.queue.front().map(|q| q.1).unwrap_or(0),
+            0x04 => self.remaining(now),
             0x0C => {
                 let full = if self.queue.len() >= 2 { (1 << 31) | 1 } else { 0 };
                 let busy = if !self.queue.is_empty() { 1 << 30 } else { 0 };
