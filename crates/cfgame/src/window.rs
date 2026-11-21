@@ -597,6 +597,10 @@ pub fn run(opts: Options) -> Result<(), String> {
         error: None,
     };
     el.run_app(&mut app).map_err(|e| e.to_string())?;
+    let dry = app.audio.underruns();
+    if dry > 0 {
+        eprintln!("cfgame: the sound device ran dry {dry} times");
+    }
     match app.error {
         Some(e) => Err(e),
         None => Ok(()),
