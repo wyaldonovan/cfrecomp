@@ -2,6 +2,7 @@
 
 pub mod audio;
 pub mod controls;
+pub mod firstrun;
 pub mod overlay;
 pub mod png;
 pub mod script;

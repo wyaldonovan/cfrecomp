@@ -5,7 +5,8 @@ use crate::audio::AudioOut;
 use crate::controls::{pads, GamepadState, Input, KeySet, MENU_KEY};
 use crate::overlay::{Menu, MenuAction};
 use crate::settings::{Aspect, Settings, Video, WindowMode};
-use n64rt::{Executor, Machine};
+use crate::firstrun::{building_ui, check_rom, first_run_ui, pick_rom};
+use n64rt::{Executor, Interp, Machine};
 use n64types::ViSnapshot;
 use std::path::PathBuf;
 use render::Renderer;
@@ -34,7 +35,19 @@ pub fn surface_action(w: u32, h: u32) -> SurfaceAction {
 
 const FRAME: Duration = Duration::from_nanos(16_683_333); // 59.94 Hz
 
+/// Which engine plays the game.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Engine {
+    Recompiled,
+    Interpreter,
+    Verify,
+}
+
 pub struct Options {
+    /// The ROM to play (`--rom`, else the one remembered); none or a bad one
+    /// shows the first-run screen.
+    pub rom: Option<PathBuf>,
+    pub engine: Engine,
     pub settings: Settings,
     /// Where changed settings are saved.
     pub settings_path: PathBuf,
@@ -82,9 +95,29 @@ struct Gpu {
     egui: egui_wgpu::Renderer,
 }
 
+/// Where the window is: asking for a ROM, compiling it, or playing.
+enum Stage {
+    NeedRom { problem: Option<String> },
+    Building { machine: Machine, jit: Box<cfjit::Jit>, job: cfjit::Precompile },
+    Playing { machine: Machine, exec: Box<dyn Executor> },
+}
+
+/// What egui draws this frame.
+enum Ui {
+    None,
+    Menu,
+    FirstRun(Option<String>),
+    Building(usize, usize),
+}
+
+/// Compile in slices of about this long, so the building screen keeps drawing.
+const BUILD_SLICE: Duration = Duration::from_millis(12);
+
 struct App {
-    machine: Machine,
-    exec: Box<dyn Executor>,
+    stage: Stage,
+    engine: Engine,
+    /// `--rom`: played this run instead of the remembered ROM, not saved.
+    rom_arg: Option<PathBuf>,
     settings: Settings,
     scale_override: Option<u32>,
     window: Option<Arc<Window>>,
@@ -225,6 +258,40 @@ impl App {
         }
     }
 
+    /// Checks a ROM and starts building from it, or asks for another. A ROM
+    /// the player chose is remembered once it passes.
+    fn start(&mut self, path: PathBuf, chosen: bool) {
+        let rom = match check_rom(&path) {
+            Ok(r) => r,
+            Err(problem) => {
+                self.stage = Stage::NeedRom { problem: Some(problem) };
+                return;
+            }
+        };
+        let mut machine = match Machine::boot(rom) {
+            Ok(m) => m,
+            Err(e) => {
+                self.stage = Stage::NeedRom { problem: Some(format!("This ROM could not be started: {e}")) };
+                return;
+            }
+        };
+        if chosen {
+            self.settings.rom = Some(path);
+            if let Err(e) = self.settings.save(&self.settings_path) {
+                self.menu.say(format!("could not save {}: {e}", self.settings_path.display()));
+            }
+        }
+        self.stage = match self.engine {
+            Engine::Recompiled => {
+                let mut jit = Box::new(cfjit::Jit::chained());
+                let job = jit.precompile_start(&mut machine.bus, machine.entry);
+                Stage::Building { machine, jit, job }
+            }
+            Engine::Interpreter => Stage::Playing { machine, exec: Box::new(Interp) },
+            Engine::Verify => Stage::Playing { machine, exec: Box::new(cfjit::Verify::new()) },
+        };
+    }
+
     /// Esc: opens the menu (pausing, keys released) or closes it.
     fn toggle_menu(&mut self) {
         self.menu.toggle();
@@ -233,6 +300,33 @@ impl App {
 
     fn frame(&mut self) {
         let (gamepads, pressed) = self.gamepads();
+        match &mut self.stage {
+            Stage::NeedRom { problem } => {
+                let ui = Ui::FirstRun(problem.clone());
+                if self.draw(None, ui) {
+                    if let Some(path) = pick_rom() {
+                        self.start(path, true);
+                    }
+                }
+                return;
+            }
+            Stage::Building { machine, jit, job } => {
+                let started = Instant::now();
+                let mut done = false;
+                while !done && started.elapsed() < BUILD_SLICE {
+                    done = jit.precompile_some(&mut machine.bus, job, 256);
+                }
+                let ui = Ui::Building(job.done(), job.total());
+                if done {
+                    if let Stage::Building { machine, jit, .. } = std::mem::replace(&mut self.stage, Stage::NeedRom { problem: None }) {
+                        self.stage = Stage::Playing { machine, exec: jit };
+                    }
+                }
+                self.draw(None, ui);
+                return;
+            }
+            Stage::Playing { .. } => {}
+        }
         if self.menu.open {
             // Paused: no game frames, no sound; a gamepad button can rebind.
             if self.menu.waiting_for().is_some() {
@@ -242,48 +336,69 @@ impl App {
                     self.act(a);
                 }
             }
-            self.draw(None);
+            self.draw(None, Ui::Menu);
             return;
         }
+        let Stage::Playing { machine, exec } = &mut self.stage else { return };
         let (pads, present) = pads(&self.settings.controls, &self.keys, &gamepads);
-        self.machine.bus.pif.present = present;
-        let out = self.machine.run_frame_with(pads, self.exec.as_mut());
+        machine.bus.pif.present = present;
+        let out = machine.run_frame_with(pads, exec.as_mut());
         self.audio.push(&out.samples, out.sample_rate);
-        self.draw(Some(&out));
+        self.draw(Some(&out), Ui::None);
         self.last = Some((out.vi, out.fb));
     }
 
-    /// Presents a new game frame, or the last one under the menu.
-    fn draw(&mut self, out: Option<&n64rt::FrameOut>) {
-        let Some(gpu) = self.gpu.as_mut() else { return };
+    /// Presents a new game frame, or the last one, with `ui` drawn over it.
+    /// True when the first-run screen's Choose ROM button was pressed.
+    fn draw(&mut self, out: Option<&n64rt::FrameOut>, ui: Ui) -> bool {
+        let mut choose = false;
+        let Some(gpu) = self.gpu.as_mut() else { return false };
         let (w, h) = (gpu.config.width, gpu.config.height);
         if surface_action(w, h) == SurfaceAction::Skip {
-            return;
+            return false;
         }
         let tex = match gpu.surface.get_current_texture() {
             Ok(t) => t,
             Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
                 gpu.surface.configure(&gpu.device, &gpu.config);
-                return;
+                return false;
             }
-            Err(_) => return,
+            Err(_) => return false,
         };
         let view = tex.texture.create_view(&Default::default());
         let mut enc = gpu.device.create_command_encoder(&Default::default());
         match (out, &self.last) {
             (Some(o), _) => gpu.renderer.draw_frame(&o.draws, &o.vi, &o.fb, &mut enc, &view, gpu.config.format, (w, h)),
             (None, Some((vi, fb))) => gpu.renderer.draw_frame(&[], vi, fb, &mut enc, &view, gpu.config.format, (w, h)),
-            (None, None) => {}
+            (None, None) => {
+                let _ = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("clear"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &view,
+                        resolve_target: None,
+                        ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                });
+            }
         }
         let mut action = None;
-        if let (true, Some(state), Some(window)) = (self.menu.open, self.egui_state.as_mut(), self.window.as_ref()) {
+        let show = !matches!(ui, Ui::None);
+        if let (true, Some(state), Some(window)) = (show, self.egui_state.as_mut(), self.window.as_ref()) {
             // Larger windows get a larger menu.
             let ppp = window.scale_factor() as f32;
             self.egui_ctx.set_zoom_factor((h as f32 / ppp / 600.0).clamp(1.0, 3.0));
             let raw = state.take_egui_input(window);
             let settings = &self.settings;
             let menu = &mut self.menu;
-            let full = self.egui_ctx.run(raw, |ctx| action = menu.ui(ctx, settings));
+            let full = self.egui_ctx.run(raw, |ctx| match &ui {
+                Ui::Menu => action = menu.ui(ctx, settings),
+                Ui::FirstRun(problem) => choose = first_run_ui(ctx, problem.as_deref()),
+                Ui::Building(done, total) => building_ui(ctx, *done, *total),
+                Ui::None => {}
+            });
             state.handle_platform_output(window, full.platform_output);
             let jobs = self.egui_ctx.tessellate(full.shapes, full.pixels_per_point);
             let screen = egui_wgpu::ScreenDescriptor { size_in_pixels: [w, h], pixels_per_point: full.pixels_per_point };
@@ -314,6 +429,11 @@ impl App {
         }
         tex.present();
         self.act(action);
+        choose
+    }
+
+    fn playing(&self) -> bool {
+        matches!(self.stage, Stage::Playing { .. })
     }
 }
 
@@ -352,11 +472,14 @@ impl ApplicationHandler for App {
         self.window = Some(window);
         let video = self.settings.video.clone();
         self.apply_video(&video);
+        if let Some(path) = self.rom_arg.clone().or_else(|| self.settings.rom.clone()) {
+            self.start(path, false);
+        }
         self.next_frame = Instant::now();
     }
 
     fn window_event(&mut self, el: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
-        if self.menu.open {
+        if self.menu.open || !self.playing() {
             if let (Some(state), Some(window)) = (self.egui_state.as_mut(), self.window.as_ref()) {
                 let _ = state.on_window_event(window, &event);
             }
@@ -376,7 +499,11 @@ impl ApplicationHandler for App {
             }
             WindowEvent::KeyboardInput { event: KeyEvent { physical_key: PhysicalKey::Code(code), state, repeat: false, .. }, .. } => {
                 let name = format!("{code:?}");
-                if self.menu.open {
+                if !self.playing() {
+                    if name == MENU_KEY && state == ElementState::Pressed {
+                        self.quit = true;
+                    }
+                } else if self.menu.open {
                     if state == ElementState::Pressed {
                         if self.menu.waiting_for().is_some() {
                             let mut s = self.settings.clone();
@@ -425,11 +552,12 @@ impl ApplicationHandler for App {
 }
 
 /// Runs the game in a window until it is closed.
-pub fn run(machine: Machine, exec: Box<dyn Executor>, opts: Options) -> Result<(), String> {
+pub fn run(opts: Options) -> Result<(), String> {
     let el = EventLoop::new().map_err(|e| e.to_string())?;
     let mut app = App {
-        machine,
-        exec,
+        rom_arg: opts.rom,
+        stage: Stage::NeedRom { problem: None },
+        engine: opts.engine,
         audio: {
             let mut a = AudioOut::new();
             a.volume = opts.settings.audio.volume as f32 / 100.0;

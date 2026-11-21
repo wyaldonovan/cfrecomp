@@ -29,6 +29,22 @@ struct Compiled {
     pa: usize,
 }
 
+/// Start-up compiling in progress: the blocks found, and how many are done.
+pub struct Precompile {
+    starts: Vec<u64>,
+    done: usize,
+}
+
+impl Precompile {
+    pub fn total(&self) -> usize {
+        self.starts.len()
+    }
+
+    pub fn done(&self) -> usize {
+        self.done
+    }
+}
+
 pub struct Jit {
     compiler: Compiler,
     /// Compiled kseg0 code by RDRAM word index, for the lookup on every
@@ -133,20 +149,38 @@ impl Jit {
     /// Finds the game's code from its entry point and compiles all of it now,
     /// before the first frame. Returns how many blocks it compiled.
     pub fn precompile(&mut self, bus: &mut N64Bus, entry: u32) -> u64 {
+        let mut job = self.precompile_start(bus, entry);
+        let all = job.total();
+        self.precompile_some(bus, &mut job, all.max(1));
+        self.precompiled
+    }
+
+    /// Finds the game's code from its entry point, to compile in slices
+    /// with `precompile_some` (a window draws between them).
+    pub fn precompile_start(&mut self, bus: &mut N64Bus, entry: u32) -> Precompile {
         let end = entry.wrapping_add(0x10_0000).min(0x8000_0000 + RDRAM_SIZE as u32);
         let starts: Vec<u64> = discover(&bus.rdram, &[entry], (entry, end))
             .into_iter()
             .map(|a| a as i32 as i64 as u64)
             .filter(|pc| !self.blocks.contains_key(&(*pc as u32)))
             .collect();
+        self.precompiled = 0;
+        Precompile { starts, done: 0 }
+    }
+
+    /// Compiles up to `n` more blocks of `job`; true when all are done.
+    pub fn precompile_some(&mut self, bus: &mut N64Bus, job: &mut Precompile, n: usize) -> bool {
+        let to = (job.done + n.max(1)).min(job.starts.len());
+        let starts = &job.starts[job.done..to];
         let before = self.compiler.compiled();
         let shapes: Vec<Vec<Insn>> = starts.iter().map(|&pc| Self::shape(pc, bus)).collect();
         let codes = self.compiler.compile_many(&shapes);
         for ((pc, insns), code) in starts.iter().zip(&shapes).zip(codes) {
             self.install(*pc, insns, code, bus);
         }
-        self.precompiled = self.compiler.compiled() - before;
-        self.precompiled
+        self.precompiled += self.compiler.compiled() - before;
+        job.done = to;
+        job.done == job.starts.len()
     }
 
     /// A recompiler whose native stores journal what they overwrite.

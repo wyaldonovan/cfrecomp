@@ -106,8 +106,8 @@ fn parse_args() -> Result<Args, String> {
     if let Some(s) = &a.script {
         a.frames = s.length();
     }
-    if a.rom.is_empty() {
-        return Err("--rom <path to your Clay Fighter: Sculptor's Cut ROM> is required".into());
+    if a.rom.is_empty() && a.headless {
+        return Err("--headless needs --rom <path to your Clay Fighter: Sculptor's Cut ROM>".into());
     }
     Ok(a)
 }
@@ -133,6 +133,28 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    if !args.headless {
+        // The window checks the ROM itself and asks for one when needed.
+        let settings_path = cfgame::settings::settings_path();
+        let (settings, notices) = cfgame::settings::Settings::load(&settings_path);
+        for n in &notices {
+            eprintln!("cfgame: settings: {n}");
+        }
+        let engine = match args.engine {
+            Engine::Recompiled => window::Engine::Recompiled,
+            Engine::Interpreter => window::Engine::Interpreter,
+            Engine::Verify => window::Engine::Verify,
+        };
+        let rom = (!args.rom.is_empty()).then(|| std::path::PathBuf::from(&args.rom));
+        let opts = window::Options { rom, engine, settings, settings_path, notices, scale_override: args.scale };
+        return match window::run(opts) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("cfgame: {e}");
+                ExitCode::from(1)
+            }
+        };
+    }
     let rom = match Rom::open(args.rom.as_ref()).and_then(|r| r.check_clay_fighter().map(|_| r)) {
         Ok(r) => r,
         Err(e) => {
@@ -164,21 +186,6 @@ fn main() -> ExitCode {
         Engine::Verify => Box::new(cfjit::Verify::new()),
     };
     let compile_secs = compile_started.elapsed().as_secs_f64();
-    if !args.headless {
-        let settings_path = cfgame::settings::settings_path();
-        let (settings, notices) = cfgame::settings::Settings::load(&settings_path);
-        for n in &notices {
-            eprintln!("cfgame: settings: {n}");
-        }
-        let opts = window::Options { settings, settings_path, notices, scale_override: args.scale };
-        return match window::run(m, exec, opts) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(e) => {
-                eprintln!("cfgame: {e}");
-                ExitCode::from(1)
-            }
-        };
-    }
     if let Some(s) = &args.script {
         m.bus.pif.present = s.ports();
     }
