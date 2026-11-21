@@ -328,3 +328,30 @@ fn load_tlut_with_a_reversed_range_does_not_panic() {
     m.words(0x1000, &[(0xF000_0000 | (10 << 14), (7 << 24) | (2 << 14)), ENDDL]);
     m.run(&mut GfxState::default());
 }
+
+/// A triangle reaching behind the camera is clipped to a guard band around
+/// the screen: no corner is drawn more than eight screens away (corners near
+/// the eye used to land around 1e10 pixels out, and the GPU dropped those
+/// triangles on some frames: the flickering sky).
+#[test]
+fn a_triangle_behind_the_camera_stays_near_the_screen() {
+    let mut m = Mem::new();
+    m.identity(0x8000);
+    let mut p = [0i16; 32];
+    p[0] = 1;
+    p[5] = 1;
+    p[10] = 1;
+    p[11] = -1;
+    m.h16(0x8040, &p);
+    m.h16(0x8100, &[640, 480, 511, 0, 640, 480, 511, 0]);
+    m.vtx(0x9000, 0, -50, -20, -10, 0, 0, [255; 4]);
+    m.vtx(0x9000, 1, 50, -20, -10, 0, 0, [255; 4]);
+    m.vtx(0x9000, 2, 0, 30, 1, 0, 0, [255; 4]); // just behind the eye
+    m.words(0x1000, &[mtx(0x8040, 0x03), mtx(0x8000, 0x02), viewport(0x8100), vtx(0x9000, 3, 0), tri1(0, 1, 2), ENDDL]);
+    let l = m.run(&mut GfxState::default());
+    let v = tris(&l);
+    assert!(!v.is_empty());
+    for v in &v {
+        assert!(v.x.abs() < 3000.0 && v.y.abs() < 3000.0, "a corner far off screen: {},{} w {}", v.x, v.y, v.w);
+    }
+}

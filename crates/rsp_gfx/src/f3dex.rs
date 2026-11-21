@@ -19,6 +19,9 @@ const DL_STACK: usize = 18;
 const MV_STACK: usize = 10;
 /// Clip plane: vertices must have w at least this to be in front.
 const NEAR_W: f32 = 1e-5;
+/// The guard band: clipping keeps corners within this many views of the
+/// centre, so a triangle passing behind the camera keeps sane coordinates.
+const GUARD: f32 = 8.0;
 
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct ClipVert {
@@ -349,13 +352,38 @@ impl Rsp {
         Vertex { x, y, z, w, s: v.s, t: v.t, rgba: v.rgba }
     }
 
-    /// Clips a triangle against the near plane (w >= NEAR_W).
+    /// How far inside each clip plane a vertex is: the eye guard (w >=
+    /// NEAR_W), then a guard band of GUARD views on each side, as the RSP
+    /// clips at its sides. (The game's NoN microcode does not clip at the
+    /// near plane.) Corners stay near the screen, where the GPU draws them
+    /// exactly.
+    fn planes(v: &ClipVert) -> [f32; 5] {
+        let [x, y, _, w] = v.pos;
+        [w - NEAR_W, GUARD * w - x, GUARD * w + x, GUARD * w - y, GUARD * w + y]
+    }
+
+    fn inside(v: &ClipVert) -> bool {
+        Self::planes(v).iter().all(|d| *d >= 0.0)
+    }
+
+    /// Clips a polygon against every plane in turn.
     fn clip(poly: &[ClipVert]) -> Vec<ClipVert> {
-        let mut out = Vec::with_capacity(4);
+        let mut poly = poly.to_vec();
+        for k in 0..5 {
+            poly = Self::clip_plane(&poly, k);
+            if poly.len() < 3 {
+                break;
+            }
+        }
+        poly
+    }
+
+    fn clip_plane(poly: &[ClipVert], k: usize) -> Vec<ClipVert> {
+        let mut out = Vec::with_capacity(poly.len() + 1);
         for i in 0..poly.len() {
             let a = &poly[i];
             let b = &poly[(i + 1) % poly.len()];
-            let (da, db) = (a.pos[3] - NEAR_W, b.pos[3] - NEAR_W);
+            let (da, db) = (Self::planes(a)[k], Self::planes(b)[k]);
             if da >= 0.0 {
                 out.push(*a);
             }
@@ -380,7 +408,7 @@ impl Rsp {
     fn tri(&mut self, st: &mut GfxState, out: &mut DrawList, a: u32, b: u32, c: u32) {
         let v = |i: u32| self.verts[(i / 2) as usize % 32];
         let tri = [v(a), v(b), v(c)];
-        let in_front = tri.iter().all(|v| v.pos[3] >= NEAR_W);
+        let in_front = tri.iter().all(Self::inside);
         if in_front && self.geometry & (G_CULL_FRONT | G_CULL_BACK) != 0 {
             let p: Vec<Vertex> = tri.iter().map(|v| self.project(v)).collect();
             let cross = (p[1].x - p[0].x) * (p[2].y - p[0].y) - (p[1].y - p[0].y) * (p[2].x - p[0].x);
