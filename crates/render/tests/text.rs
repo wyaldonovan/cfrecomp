@@ -154,3 +154,38 @@ fn replaced_letters_are_recorded_by_texture() {
     assert_eq!(stats.drawn.iter().copied().collect::<Vec<_>>(), vec![0xA1]);
     assert_eq!(stats.unknown.iter().copied().collect::<Vec<_>>(), vec![0x77]);
 }
+
+/// A glyph drawn huge (300x300 native pixels at 8x) is rasterised at a
+/// bounded size, quickly; the sampler scales it up.
+#[test]
+fn a_huge_glyph_box_is_rasterised_at_a_bounded_size() {
+    let mut t = render::text::TextRenderer::new(GlyphTable::parse(TABLE).unwrap());
+    let v = |x: f32, y: f32, s: f32, tt: f32| Vertex { x, y, z: 0.0, w: 1.0, s, t: tt, rgba: [255; 4] };
+    let (a, b) = (10.0, 310.0);
+    let cmd = DrawCmd::Tris {
+        verts: vec![v(a, a, 0.0, 0.0), v(b, b, 8.0, 8.0), v(b, a, 8.0, 0.0), v(a, a, 0.0, 0.0), v(a, b, 0.0, 8.0), v(b, b, 8.0, 8.0)],
+        state: glyph_state(0xA1),
+    };
+    let started = std::time::Instant::now();
+    let out = t.replace(&cmd, 8).expect("replaced");
+    let elapsed = started.elapsed();
+    let DrawCmd::Tris { state, .. } = &out[0] else { panic!() };
+    let tex = state.tex.as_ref().unwrap();
+    assert!(tex.width <= render::text::GLYPH_RASTER_MAX && tex.height <= render::text::GLYPH_RASTER_MAX, "{}x{}", tex.width, tex.height);
+    assert!(elapsed.as_millis() < 100, "took {elapsed:?}");
+}
+
+/// Tiny boxes and empty glyphs never panic: they draw something or the bitmap.
+#[test]
+fn tiny_and_empty_glyphs_do_not_panic() {
+    let table = format!("{TABLE}\n[[glyph]]\ntexture = \"00000000000000E0\"\nw = 0\nh = 0\nchar = \"B\"\n");
+    let mut t = render::text::TextRenderer::new(GlyphTable::parse(&table).unwrap());
+    let v = |x: f32, y: f32, s: f32, tt: f32| Vertex { x, y, z: 0.0, w: 1.0, s, t: tt, rgba: [255; 4] };
+    let quad_at = |key: u64, size: f32| DrawCmd::Tris {
+        verts: vec![v(0.0, 0.0, 0.0, 0.0), v(size, size, 8.0, 8.0), v(size, 0.0, 8.0, 0.0), v(0.0, 0.0, 0.0, 0.0), v(0.0, size, 0.0, 8.0), v(size, size, 8.0, 8.0)],
+        state: glyph_state(key),
+    };
+    let _ = t.replace(&quad_at(0xA1, 0.01), 1);
+    let _ = t.replace(&quad_at(0xA1, 1.0), 1);
+    let _ = t.replace(&quad_at(0xE0, 8.0), 8);
+}

@@ -32,11 +32,13 @@ pub struct Menu {
     load_notices: Vec<String>,
     /// The player the controls page shows.
     player: usize,
+    /// The connected gamepads: gilrs id and name.
+    gamepads: Vec<(usize, String)>,
 }
 
 impl Menu {
     pub fn new(load_notices: Vec<String>) -> Menu {
-        Menu { open: false, page: Page::Main, waiting_for: None, notice: None, load_notices, player: 0 }
+        Menu { open: false, page: Page::Main, waiting_for: None, notice: None, load_notices, player: 0, gamepads: Vec::new() }
     }
 
     pub fn page(&self) -> Page {
@@ -49,6 +51,11 @@ impl Menu {
 
     pub fn notice(&self) -> Option<&str> {
         self.notice.as_deref()
+    }
+
+    /// The gamepads connected now, by gilrs id and name, for the controls page.
+    pub fn set_gamepads(&mut self, pads: Vec<(usize, String)>) {
+        self.gamepads = pads;
     }
 
     /// Shows a message under the menu (a save that failed, say).
@@ -93,6 +100,10 @@ impl Menu {
             .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
             .show(ctx, |ui| {
                 ui.set_min_width(360.0);
+                if let Some(n) = &self.notice {
+                    ui.colored_label(egui::Color32::from_rgb(255, 210, 90), n.as_str());
+                    ui.separator();
+                }
                 match self.page {
                     Page::Main => action = self.main(ui),
                     Page::Video => self.video(ui, &mut s.video),
@@ -111,10 +122,6 @@ impl Menu {
                         self.page = Page::Main;
                         self.waiting_for = None;
                     }
-                }
-                if let Some(n) = &self.notice {
-                    ui.separator();
-                    ui.label(n.as_str());
                 }
                 if !self.load_notices.is_empty() {
                     ui.separator();
@@ -193,12 +200,17 @@ impl Menu {
             ui.selectable_value(&mut self.player, 1, "Player 2");
         });
         let p = self.player;
-        ui.horizontal(|ui| {
-            ui.checkbox(&mut c.players[p].keyboard, "Keyboard");
+        ui.checkbox(&mut c.players[p].keyboard, "Keyboard");
+        ui.horizontal_wrapped(|ui| {
             ui.label("Gamepad");
             ui.selectable_value(&mut c.players[p].pad, None, "None");
-            for id in 0..4 {
-                ui.selectable_value(&mut c.players[p].pad, Some(id), format!("{}", id + 1));
+            for (id, name) in &self.gamepads {
+                let twin = self.gamepads.iter().filter(|(_, n)| n == name).count() > 1;
+                let label = if twin { format!("{name} ({})", id + 1) } else { name.clone() };
+                ui.selectable_value(&mut c.players[p].pad, Some(*id), label);
+            }
+            if let Some(id) = c.players[p].pad.filter(|id| !self.gamepads.iter().any(|(g, _)| g == id)) {
+                ui.label(format!("gamepad {} (not connected)", id + 1));
             }
         });
         ui.add(egui::Slider::new(&mut c.deadzone, 0..=90).text("Stick dead zone %"));

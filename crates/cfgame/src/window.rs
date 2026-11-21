@@ -220,9 +220,24 @@ impl App {
     }
 
     /// The connected gamepads by gilrs id, and the buttons pressed since
-    /// the last call (for rebinding).
+    /// the last call (for rebinding). Also tells the menu their names, and
+    /// gives a gamepad back to its player when it returns under a new id.
     fn gamepads(&mut self) -> (Vec<(usize, GamepadState)>, Vec<String>) {
-        let Some(g) = self.gilrs.as_mut() else { return (Vec::new(), Vec::new()) };
+        let (list, pressed, names) = self.poll_gamepads();
+        self.menu.set_gamepads(names);
+        let ids: Vec<usize> = list.iter().map(|(id, _)| *id).collect();
+        let mut s = self.settings.clone();
+        if let Some(n) = s.controls.adopt(&ids) {
+            eprintln!("cfgame: {n}");
+            self.apply(s);
+            self.menu.say(n);
+        }
+        (list, pressed)
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn poll_gamepads(&mut self) -> (Vec<(usize, GamepadState)>, Vec<String>, Vec<(usize, String)>) {
+        let Some(g) = self.gilrs.as_mut() else { return (Vec::new(), Vec::new(), Vec::new()) };
         let mut pressed = Vec::new();
         while let Some(e) = g.next_event() {
             if let gilrs::EventType::ButtonPressed(b, _) = e.event {
@@ -231,7 +246,10 @@ impl App {
         }
         let mut list: Vec<_> = g.gamepads().filter(|(_, p)| p.is_connected()).map(|(id, p)| (usize::from(id), gamepad_state(&p))).collect();
         list.sort_by_key(|(id, _)| *id);
-        (list, pressed)
+        let mut names: Vec<(usize, String)> =
+            g.gamepads().filter(|(_, p)| p.is_connected()).map(|(id, p)| (usize::from(id), p.name().to_string())).collect();
+        names.sort_by_key(|(id, _)| *id);
+        (list, pressed, names)
     }
 
     /// Applies and saves what the menu changed.

@@ -82,7 +82,51 @@ impl Default for Audio {
 }
 
 pub use crate::controls::Controls;
-use crate::controls::{Input, PlayerControls, MENU_KEY};
+use crate::controls::{Control, Input, PlayerControls, MENU_KEY};
+
+/// The start of `v` as written, for a notice.
+fn short(v: &Value) -> String {
+    let t = v.to_string();
+    if t.chars().count() > 40 {
+        format!("{}...", t.chars().take(40).collect::<String>())
+    } else {
+        t
+    }
+}
+
+/// One `[[controls.players]]` section over that player's defaults: what it
+/// leaves out keeps the default, an unreadable binding is dropped by itself.
+fn player(v: &Value, p: usize, into: &mut PlayerControls, n: &mut Vec<String>) {
+    let section = format!("controls.players[{}]", p + 1);
+    let Value::Table(t) = v else {
+        n.push(format!("{section} should be a section; using its defaults"));
+        return;
+    };
+    unknown(t, &section, &["keyboard", "pad", "bindings"], n);
+    field(t, &section, "keyboard", &mut into.keyboard, |_| true, n);
+    if let Some(pad) = t.get("pad") {
+        match pad.as_integer() {
+            Some(id) => into.pad = (id >= 0).then_some(id as usize),
+            None => n.push(format!("{section}.pad = {} is not a gamepad number; using the default", short(pad))),
+        }
+    }
+    match t.get("bindings") {
+        None => {}
+        Some(Value::Array(list)) => {
+            into.bindings = list
+                .iter()
+                .filter_map(|b| match b.clone().try_into::<(Control, Input)>() {
+                    Ok(x) => Some(x),
+                    Err(_) => {
+                        n.push(format!("{section}.bindings: {} is not a binding we understand; dropped", short(b)));
+                        None
+                    }
+                })
+                .collect();
+        }
+        Some(other) => n.push(format!("{section}.bindings = {} is not a list of bindings; using the default", short(other))),
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -176,7 +220,19 @@ impl Settings {
         }
         if let Some(c) = section(&t, "controls", n) {
             unknown(c, "controls", &["players", "deadzone"], n);
-            field::<[PlayerControls; 2]>(c, "controls", "players", &mut s.controls.players, |_| true, n);
+            match c.get("players") {
+                None => {}
+                Some(Value::Array(players)) => {
+                    for (p, v) in players.iter().enumerate() {
+                        if p >= 2 {
+                            n.push(format!("controls.players has {} players; only 2 are used", players.len()));
+                            break;
+                        }
+                        player(v, p, &mut s.controls.players[p], n);
+                    }
+                }
+                Some(_) => n.push("controls.players should be a list of [[controls.players]] sections; using the default controls".into()),
+            }
             field(c, "controls", "deadzone", &mut s.controls.deadzone, |d| *d <= 90, n);
             for (p, pc) in s.controls.players.iter_mut().enumerate() {
                 let before = pc.bindings.len();

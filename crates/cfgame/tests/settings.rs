@@ -151,3 +151,53 @@ keyboard = false
     assert_eq!(b.len(), 1, "{b:?}");
     assert!(notices.iter().any(|n| n.contains("Esc")), "{notices:?}");
 }
+
+/// A hand-edited player section keeps the defaults for what it leaves out.
+#[test]
+fn a_partial_player_section_keeps_the_rest_of_its_defaults() {
+    let text = "[controls]
+[[controls.players]]
+keyboard = false
+[[controls.players]]
+keyboard = true
+";
+    let (s, notices) = Settings::load(&temp("partial", Some(text)));
+    let d = cfgame::controls::Controls::default();
+    assert!(!s.controls.players[0].keyboard);
+    assert_eq!(s.controls.players[0].bindings, d.players[0].bindings, "player 1 keeps the default bindings");
+    assert_eq!(s.controls.players[0].pad, d.players[0].pad);
+    assert!(s.controls.players[1].keyboard);
+    assert_eq!(s.controls.players[1].pad, d.players[1].pad, "player 2 keeps the second gamepad");
+    assert_eq!(s.controls.players[1].bindings, d.players[1].bindings);
+    assert!(notices.is_empty(), "{notices:?}");
+}
+
+/// One unreadable binding is dropped by itself, with a short notice.
+#[test]
+fn one_bad_binding_drops_only_itself() {
+    let text = "[controls]
+[[controls.players]]
+bindings = [[\"A\", { Key = \"KeyM\" }], [\"Jump\", { Key = \"KeyN\" }]]
+mystery = 1
+[[controls.players]]
+";
+    let (s, notices) = Settings::load(&temp("onebad", Some(text)));
+    let b = &s.controls.players[0].bindings;
+    assert_eq!(b.len(), 1, "{b:?}");
+    assert_eq!(s.controls.players[1], cfgame::controls::Controls::default().players[1], "player 2 untouched");
+    assert!(notices.iter().any(|n| n.contains("controls.players[1].bindings") && n.contains("Jump")), "{notices:?}");
+    assert!(notices.iter().any(|n| n.contains("mystery")), "{notices:?}");
+    assert!(notices.iter().all(|n| n.len() < 160), "short notices: {notices:?}");
+}
+
+/// A player set to no gamepad stays that way across a save and load.
+#[test]
+fn no_gamepad_round_trips() {
+    let p = temp("nopad", None);
+    let mut s = Settings::default();
+    s.controls.players[1].pad = None;
+    s.save(&p).unwrap();
+    let (back, notices) = Settings::load(&p);
+    assert!(notices.is_empty(), "{notices:?}");
+    assert_eq!(back.controls.players[1].pad, None);
+}

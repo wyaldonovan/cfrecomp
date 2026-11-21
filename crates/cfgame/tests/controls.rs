@@ -204,3 +204,25 @@ fn player_1_keyboard_off_ignores_keys() {
     c.players[0].keyboard = false;
     assert_eq!(pads(&c, &keys(&["KeyK"]), &[]).0[0].buttons, 0);
 }
+
+/// A pad that comes back under a new id (another USB port, Bluetooth) is
+/// taken by the player whose pad is missing, when no one else has it.
+#[test]
+fn a_returning_pad_with_a_new_id_is_adopted() {
+    let mut c = Controls::default();
+    // Only one gamepad, id 0: player 1 has it, player 2 waits; nothing to adopt.
+    assert_eq!(c.adopt(&[0]), None);
+    // Player 2's pad (id 1) comes back as id 5.
+    let notice = c.adopt(&[0, 5]).expect("a notice");
+    assert_eq!(c.players[1].pad, Some(5));
+    assert!(notice.contains("player 2"), "{notice}");
+    assert_eq!(c.adopt(&[0, 5]), None, "settled");
+    // Two unclaimed pads at once: which is whose is not guessed.
+    let mut c = Controls::default();
+    assert_eq!(c.adopt(&[7, 8]), None);
+    assert_eq!((c.players[0].pad, c.players[1].pad), (Some(0), Some(1)));
+    // A player set to no gamepad never adopts one.
+    let mut c = Controls::default();
+    c.players[1].pad = None;
+    assert_eq!(c.adopt(&[0, 5]), None);
+}

@@ -128,7 +128,8 @@ impl Input {
 pub struct PlayerControls {
     /// The keyboard plays for this player.
     pub keyboard: bool,
-    /// The gilrs id of this player's gamepad.
+    /// The gilrs id of this player's gamepad (written -1 for none).
+    #[serde(with = "pad_id")]
     pub pad: Option<usize>,
     pub bindings: Vec<(Control, Input)>,
 }
@@ -136,6 +137,21 @@ pub struct PlayerControls {
 impl Default for PlayerControls {
     fn default() -> Self {
         PlayerControls { keyboard: false, pad: None, bindings: Vec::new() }
+    }
+}
+
+/// A gamepad id in the settings file: -1 is no gamepad, so a player set to
+/// none stays none rather than falling back to the default pad.
+pub mod pad_id {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(v: &Option<usize>, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_i64(v.map_or(-1, |id| id as i64))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<usize>, D::Error> {
+        let v = i64::deserialize(d)?;
+        Ok((v >= 0).then_some(v as usize))
     }
 }
 
@@ -228,6 +244,19 @@ impl Controls {
         pc.bindings.retain(|(c, i)| !(*c == control && i.same_kind(&input)));
         pc.bindings.push((control, input.clone()));
         (!replaced.is_empty()).then(|| format!("{} was {}; now player {} {}", input.label(), replaced.join(", "), player.min(1) + 1, control.label()))
+    }
+
+    /// A gamepad that came back as a new device (another port, Bluetooth)
+    /// gets a new id: when exactly one connected gamepad belongs to nobody
+    /// and a player's gamepad is missing, that player takes it. Returns a
+    /// notice when it does.
+    pub fn adopt(&mut self, connected: &[usize]) -> Option<String> {
+        let claimed: Vec<usize> = self.players.iter().filter_map(|p| p.pad).collect();
+        let free: Vec<usize> = connected.iter().copied().filter(|id| !claimed.contains(id)).collect();
+        let [id] = free[..] else { return None };
+        let p = self.players.iter().position(|pc| pc.pad.is_some_and(|mine| !connected.contains(&mine)))?;
+        self.players[p].pad = Some(id);
+        Some(format!("A gamepad came back as a new device: player {} plays with it now", p + 1))
     }
 
     /// The inputs bound to one player's control.

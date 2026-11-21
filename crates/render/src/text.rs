@@ -137,6 +137,13 @@ pub struct GlyphBox {
 /// The largest texture, in texels, that counts as a letter.
 pub const GLYPH_MAX: u32 = 32;
 
+/// The largest letter texture rasterised, in pixels per side: a bigger
+/// letter is drawn from this size, scaled up by the sampler.
+pub const GLYPH_RASTER_MAX: u32 = 192;
+
+/// Rasterised letters kept before the cache starts over.
+const CACHE_MAX: usize = 2048;
+
 const COPY: u32 = 2;
 
 fn texel(tex: &TextureRef, s: f32, t: f32) -> (f32, f32) {
@@ -300,11 +307,18 @@ impl TextRenderer {
         let mut out = Vec::with_capacity(boxes.len());
         for (i, (b, g)) in boxes.iter().zip(&glyphs).enumerate() {
             let [x0, y0, x1, y1] = b.screen;
-            let bw = ((x1 - x0) * scale).round().max(1.0) as u32;
-            let bh = ((y1 - y0) * scale).round().max(1.0) as u32;
+            let (mut bw, mut bh) = ((x1 - x0) * scale, (y1 - y0) * scale);
+            let big = bw.max(bh) / GLYPH_RASTER_MAX as f32;
+            if big > 1.0 {
+                (bw, bh) = (bw / big, bh / big);
+            }
+            let (bw, bh) = (bw.round().max(1.0) as u32, bh.round().max(1.0) as u32);
             let (s0, t0) = (b.s.round() as i32, b.t.round() as i32);
             let key = (tex.key, s0, t0, bw, bh);
             if !self.cache.contains_key(&key) {
+                if self.cache.len() >= CACHE_MAX {
+                    self.cache.clear();
+                }
                 let made = self.make(tex, s0, t0, g, bw, bh);
                 self.cache.insert(key, made);
             }
@@ -462,23 +476,22 @@ impl TextRenderer {
     }
 }
 
-/// The coverage grown by `r` pixels in every direction (the outline).
+/// The coverage grown by `r` pixels in every direction (the outline): a
+/// maximum over a square, in two passes.
 fn dilate(src: &[f32], w: usize, h: usize, r: f32) -> Vec<f32> {
-    let ri = r.ceil() as i32;
+    let ri = r.round().max(0.0) as usize;
+    let mut rows = vec![0f32; w * h];
+    for y in 0..h {
+        for x in 0..w {
+            let (a, b) = (x.saturating_sub(ri), (x + ri).min(w - 1));
+            rows[y * w + x] = src[y * w + a..=y * w + b].iter().copied().fold(0.0, f32::max);
+        }
+    }
     let mut out = vec![0f32; w * h];
-    for y in 0..h as i32 {
-        for x in 0..w as i32 {
-            let mut best = 0f32;
-            for dy in -ri..=ri {
-                for dx in -ri..=ri {
-                    let (xx, yy) = (x + dx, y + dy);
-                    let near = (dx * dx + dy * dy) as f32 <= r * r + 0.5;
-                    if near && xx >= 0 && yy >= 0 && xx < w as i32 && yy < h as i32 {
-                        best = best.max(src[yy as usize * w + xx as usize]);
-                    }
-                }
-            }
-            out[y as usize * w + x as usize] = best;
+    for y in 0..h {
+        let (a, b) = (y.saturating_sub(ri), (y + ri).min(h - 1));
+        for x in 0..w {
+            out[y * w + x] = (a..=b).map(|yy| rows[yy * w + x]).fold(0.0, f32::max);
         }
     }
     out

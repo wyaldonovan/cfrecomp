@@ -144,3 +144,18 @@ fn load_notices_show_on_the_first_open() {
     h.frame(Vec::new());
     assert!(h.texts.iter().any(|(t, _)| t.contains("video.scale")), "{:?}", h.texts);
 }
+
+#[test]
+fn controls_page_names_the_connected_gamepads() {
+    let mut h = Harness::new();
+    h.menu.set_gamepads(vec![(0, "Wired Pad".into()), (5, "Wireless Pad".into())]);
+    h.click("Controls");
+    assert!(h.has("Wired Pad"), "{:?}", h.texts.iter().map(|t| &t.0).collect::<Vec<_>>());
+    match h.click("Wireless Pad") {
+        Some(MenuAction::Changed(s)) => assert_eq!(s.controls.players[0].pad, Some(5)),
+        other => panic!("{other:?}"),
+    }
+    // Player 2's pad (id 1) is not connected, and says so.
+    h.click("Player 2");
+    assert!(h.texts.iter().any(|(t, _)| t.contains("not connected")), "{:?}", h.texts.iter().map(|t| &t.0).collect::<Vec<_>>());
+}
