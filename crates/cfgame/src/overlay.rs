@@ -1,0 +1,226 @@
+//! The Esc menu: video, audio, controls and text settings, drawn with egui
+//! over the paused game. It edits a copy of the settings and hands back
+//! every change at once, for the window to apply and save.
+
+use crate::controls::{Control, Input};
+use crate::settings::{Aspect, Filter, Scale, Settings, WindowMode};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Page {
+    Main,
+    Video,
+    Audio,
+    Controls,
+    Text,
+}
+
+#[derive(Debug, Clone)]
+pub enum MenuAction {
+    Resume,
+    Changed(Settings),
+    Quit,
+}
+
+pub struct Menu {
+    pub open: bool,
+    page: Page,
+    /// The player and control waiting for its next key or button.
+    waiting_for: Option<(usize, Control)>,
+    /// The last thing the menu has to say (a replaced binding, a refusal).
+    notice: Option<String>,
+    /// What loading the settings file had to say, shown until first closed.
+    load_notices: Vec<String>,
+    /// The player the controls page shows.
+    player: usize,
+}
+
+impl Menu {
+    pub fn new(load_notices: Vec<String>) -> Menu {
+        Menu { open: false, page: Page::Main, waiting_for: None, notice: None, load_notices, player: 0 }
+    }
+
+    pub fn page(&self) -> Page {
+        self.page
+    }
+
+    pub fn waiting_for(&self) -> Option<(usize, Control)> {
+        self.waiting_for
+    }
+
+    pub fn notice(&self) -> Option<&str> {
+        self.notice.as_deref()
+    }
+
+    /// Shows a message under the menu (a save that failed, say).
+    pub fn say(&mut self, notice: String) {
+        self.notice = Some(notice);
+    }
+
+    /// Opens on the main page, or closes, forgetting any wait.
+    pub fn toggle(&mut self) {
+        self.open = !self.open;
+        self.page = Page::Main;
+        self.waiting_for = None;
+        if !self.open {
+            self.load_notices.clear();
+            self.notice = None;
+        }
+    }
+
+    /// The next key or button after a binding was clicked. Esc cancels
+    /// (and is never bound); anything else is bound, saying what it replaced.
+    pub fn capture(&mut self, input: Input, settings: &mut Settings) -> Option<MenuAction> {
+        let (player, control) = self.waiting_for.take()?;
+        let notice = settings.controls.bind(player, control, input.clone());
+        let refused = input == Input::Key(crate::controls::MENU_KEY.into());
+        self.notice = notice;
+        (!refused).then(|| MenuAction::Changed(settings.clone()))
+    }
+
+    /// Draws the menu; returns what the player did this frame.
+    pub fn ui(&mut self, ctx: &egui::Context, settings: &Settings) -> Option<MenuAction> {
+        if !self.open {
+            return None;
+        }
+        let mut s = settings.clone();
+        let mut action = None;
+        egui::Area::new(egui::Id::new("dim")).order(egui::Order::Background).fixed_pos(egui::Pos2::ZERO).show(ctx, |ui| {
+            ui.painter().rect_filled(ctx.screen_rect(), 0.0, egui::Color32::from_black_alpha(150));
+        });
+        egui::Window::new("Clay Fighter: Sculptor's Cut")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.set_min_width(360.0);
+                match self.page {
+                    Page::Main => action = self.main(ui),
+                    Page::Video => self.video(ui, &mut s.video),
+                    Page::Audio => {
+                        ui.add(egui::Slider::new(&mut s.audio.volume, 0..=100).text("Volume"));
+                    }
+                    Page::Controls => self.controls(ui, &mut s.controls),
+                    Page::Text => {
+                        ui.checkbox(&mut s.text.replace, "Sharp text");
+                        ui.label("Redraws the game's lettering from a vector font at full resolution.");
+                    }
+                }
+                if self.page != Page::Main {
+                    ui.separator();
+                    if ui.button("Back").clicked() {
+                        self.page = Page::Main;
+                        self.waiting_for = None;
+                    }
+                }
+                if let Some(n) = &self.notice {
+                    ui.separator();
+                    ui.label(n.as_str());
+                }
+                if !self.load_notices.is_empty() {
+                    ui.separator();
+                    ui.label("The settings file had problems:");
+                    for n in &self.load_notices {
+                        ui.small(n.as_str());
+                    }
+                }
+            });
+        if action.is_none() && s != *settings {
+            action = Some(MenuAction::Changed(s));
+        }
+        action
+    }
+
+    fn main(&mut self, ui: &mut egui::Ui) -> Option<MenuAction> {
+        let mut action = None;
+        ui.vertical_centered_justified(|ui| {
+            if ui.button("Resume").clicked() {
+                action = Some(MenuAction::Resume);
+            }
+            for (label, page) in [("Video", Page::Video), ("Audio", Page::Audio), ("Controls", Page::Controls), ("Text", Page::Text)] {
+                if ui.button(label).clicked() {
+                    self.page = page;
+                    self.notice = None;
+                }
+            }
+            if ui.button("Quit").clicked() {
+                action = Some(MenuAction::Quit);
+            }
+        });
+        action
+    }
+
+    fn video(&mut self, ui: &mut egui::Ui, v: &mut crate::settings::Video) {
+        egui::Grid::new("video").num_columns(2).spacing([16.0, 8.0]).show(ui, |ui| {
+            ui.label("Resolution");
+            ui.vertical(|ui| {
+                ui.horizontal(|ui| {
+                    for k in 1..=8 {
+                        ui.selectable_value(&mut v.scale, Scale::Fixed(k), format!("{k}x"));
+                    }
+                });
+                ui.selectable_value(&mut v.scale, Scale::MatchWindow, "Match window");
+            });
+            ui.end_row();
+            ui.label("Picture");
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut v.aspect, Aspect::Bars, "4:3");
+                ui.selectable_value(&mut v.aspect, Aspect::Stretch, "Stretch");
+            });
+            ui.end_row();
+            ui.label("Filtering");
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut v.filter, Filter::Game, "As the game");
+                ui.selectable_value(&mut v.filter, Filter::Sharp, "Sharp");
+                ui.selectable_value(&mut v.filter, Filter::Smooth, "Smooth");
+            });
+            ui.end_row();
+            ui.label("Window");
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut v.window, WindowMode::Windowed, "Windowed");
+                ui.selectable_value(&mut v.window, WindowMode::Borderless, "Borderless");
+                ui.selectable_value(&mut v.window, WindowMode::Fullscreen, "Fullscreen");
+            });
+            ui.end_row();
+            ui.label("");
+            ui.checkbox(&mut v.vsync, "VSync");
+            ui.end_row();
+        });
+    }
+
+    fn controls(&mut self, ui: &mut egui::Ui, c: &mut crate::controls::Controls) {
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut self.player, 0, "Player 1");
+            ui.selectable_value(&mut self.player, 1, "Player 2");
+        });
+        let p = self.player;
+        ui.horizontal(|ui| {
+            ui.checkbox(&mut c.players[p].keyboard, "Keyboard");
+            ui.label("Gamepad");
+            ui.selectable_value(&mut c.players[p].pad, None, "None");
+            for id in 0..4 {
+                ui.selectable_value(&mut c.players[p].pad, Some(id), format!("{}", id + 1));
+            }
+        });
+        ui.add(egui::Slider::new(&mut c.deadzone, 0..=90).text("Stick dead zone %"));
+        egui::Grid::new("bindings").num_columns(2).spacing([16.0, 4.0]).show(ui, |ui| {
+            for control in Control::ALL {
+                ui.label(control.label());
+                let text = if self.waiting_for == Some((p, control)) {
+                    "Press a key or button...".to_string()
+                } else {
+                    let names: Vec<String> = c.inputs(p, control).iter().map(|i| i.label()).collect();
+                    if names.is_empty() {
+                        "(none)".to_string()
+                    } else {
+                        names.join(", ")
+                    }
+                };
+                if ui.button(text).clicked() {
+                    self.waiting_for = Some((p, control));
+                    self.notice = None;
+                }
+                ui.end_row();
+            }
+        });
+    }
+}

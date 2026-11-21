@@ -2,6 +2,7 @@
 
 pub mod audio;
 pub mod controls;
+pub mod overlay;
 pub mod png;
 pub mod script;
 pub mod settings;

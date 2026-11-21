@@ -2,9 +2,12 @@
 //! and frame pacing at 60 Hz against the real clock.
 
 use crate::audio::AudioOut;
-use crate::controls::{pads, GamepadState, KeySet, MENU_KEY};
+use crate::controls::{pads, GamepadState, Input, KeySet, MENU_KEY};
+use crate::overlay::{Menu, MenuAction};
 use crate::settings::{Aspect, Settings, Video, WindowMode};
 use n64rt::{Executor, Machine};
+use n64types::ViSnapshot;
+use std::path::PathBuf;
 use render::Renderer;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -33,6 +36,10 @@ const FRAME: Duration = Duration::from_nanos(16_683_333); // 59.94 Hz
 
 pub struct Options {
     pub settings: Settings,
+    /// Where changed settings are saved.
+    pub settings_path: PathBuf,
+    /// What loading the settings file had to say, for the menu.
+    pub notices: Vec<String>,
     /// `--scale`: this run only, over the settings file.
     pub scale_override: Option<u32>,
 }
@@ -72,6 +79,7 @@ struct Gpu {
     config: wgpu::SurfaceConfiguration,
     present_modes: Vec<wgpu::PresentMode>,
     renderer: Renderer,
+    egui: egui_wgpu::Renderer,
 }
 
 struct App {
@@ -86,6 +94,13 @@ struct App {
     audio: AudioOut,
     next_frame: Instant,
     error: Option<String>,
+    settings_path: PathBuf,
+    menu: Menu,
+    egui_ctx: egui::Context,
+    egui_state: Option<egui_winit::State>,
+    /// The last game frame's picture, shown under the menu.
+    last: Option<(ViSnapshot, Vec<u8>)>,
+    quit: bool,
 }
 
 impl App {
@@ -119,7 +134,8 @@ impl App {
             surface.configure(&device, &config);
         }
         let renderer = Renderer::new(&device, &queue, 2);
-        Ok(Gpu { surface, device, queue, config, present_modes, renderer })
+        let egui = egui_wgpu::Renderer::new(&device, format, None, 1, false);
+        Ok(Gpu { surface, device, queue, config, present_modes, renderer, egui })
     }
 
     /// The internal scale for the current window size.
@@ -169,21 +185,72 @@ impl App {
         }
     }
 
-    /// The connected gamepads by gilrs id.
-    fn gamepads(&mut self) -> Vec<(usize, GamepadState)> {
-        let Some(g) = self.gilrs.as_mut() else { return Vec::new() };
-        while g.next_event().is_some() {}
+    /// The connected gamepads by gilrs id, and the buttons pressed since
+    /// the last call (for rebinding).
+    fn gamepads(&mut self) -> (Vec<(usize, GamepadState)>, Vec<String>) {
+        let Some(g) = self.gilrs.as_mut() else { return (Vec::new(), Vec::new()) };
+        let mut pressed = Vec::new();
+        while let Some(e) = g.next_event() {
+            if let gilrs::EventType::ButtonPressed(b, _) = e.event {
+                pressed.push(format!("{b:?}"));
+            }
+        }
         let mut list: Vec<_> = g.gamepads().filter(|(_, p)| p.is_connected()).map(|(id, p)| (usize::from(id), gamepad_state(&p))).collect();
         list.sort_by_key(|(id, _)| *id);
-        list
+        (list, pressed)
+    }
+
+    /// Applies and saves what the menu changed.
+    fn apply(&mut self, s: Settings) {
+        if s.video != self.settings.video {
+            self.apply_video(&s.video);
+        }
+        self.audio.volume = s.audio.volume as f32 / 100.0;
+        self.settings = s;
+        if let Err(e) = self.settings.save(&self.settings_path) {
+            self.menu.say(format!("could not save {}: {e}", self.settings_path.display()));
+        }
+    }
+
+    fn act(&mut self, action: Option<MenuAction>) {
+        match action {
+            Some(MenuAction::Resume) => self.menu.toggle(),
+            Some(MenuAction::Quit) => self.quit = true,
+            Some(MenuAction::Changed(s)) => self.apply(s),
+            None => {}
+        }
+    }
+
+    /// Esc: opens the menu (pausing, keys released) or closes it.
+    fn toggle_menu(&mut self) {
+        self.menu.toggle();
+        self.keys.clear();
     }
 
     fn frame(&mut self) {
-        let gamepads = self.gamepads();
+        let (gamepads, pressed) = self.gamepads();
+        if self.menu.open {
+            // Paused: no game frames, no sound; a gamepad button can rebind.
+            if self.menu.waiting_for().is_some() {
+                if let Some(b) = pressed.into_iter().next() {
+                    let mut s = self.settings.clone();
+                    let a = self.menu.capture(Input::Pad(b), &mut s);
+                    self.act(a);
+                }
+            }
+            self.draw(None);
+            return;
+        }
         let (pads, present) = pads(&self.settings.controls, &self.keys, &gamepads);
         self.machine.bus.pif.present = present;
         let out = self.machine.run_frame_with(pads, self.exec.as_mut());
         self.audio.push(&out.samples, out.sample_rate);
+        self.draw(Some(&out));
+        self.last = Some((out.vi, out.fb));
+    }
+
+    /// Presents a new game frame, or the last one under the menu.
+    fn draw(&mut self, out: Option<&n64rt::FrameOut>) {
         let Some(gpu) = self.gpu.as_mut() else { return };
         let (w, h) = (gpu.config.width, gpu.config.height);
         if surface_action(w, h) == SurfaceAction::Skip {
@@ -199,9 +266,50 @@ impl App {
         };
         let view = tex.texture.create_view(&Default::default());
         let mut enc = gpu.device.create_command_encoder(&Default::default());
-        gpu.renderer.draw_frame(&out.draws, &out.vi, &out.fb, &mut enc, &view, gpu.config.format, (w, h));
-        gpu.queue.submit([enc.finish()]);
+        match (out, &self.last) {
+            (Some(o), _) => gpu.renderer.draw_frame(&o.draws, &o.vi, &o.fb, &mut enc, &view, gpu.config.format, (w, h)),
+            (None, Some((vi, fb))) => gpu.renderer.draw_frame(&[], vi, fb, &mut enc, &view, gpu.config.format, (w, h)),
+            (None, None) => {}
+        }
+        let mut action = None;
+        if let (true, Some(state), Some(window)) = (self.menu.open, self.egui_state.as_mut(), self.window.as_ref()) {
+            // Larger windows get a larger menu.
+            let ppp = window.scale_factor() as f32;
+            self.egui_ctx.set_zoom_factor((h as f32 / ppp / 600.0).clamp(1.0, 3.0));
+            let raw = state.take_egui_input(window);
+            let settings = &self.settings;
+            let menu = &mut self.menu;
+            let full = self.egui_ctx.run(raw, |ctx| action = menu.ui(ctx, settings));
+            state.handle_platform_output(window, full.platform_output);
+            let jobs = self.egui_ctx.tessellate(full.shapes, full.pixels_per_point);
+            let screen = egui_wgpu::ScreenDescriptor { size_in_pixels: [w, h], pixels_per_point: full.pixels_per_point };
+            for (id, delta) in &full.textures_delta.set {
+                gpu.egui.update_texture(&gpu.device, &gpu.queue, *id, delta);
+            }
+            let cmds = gpu.egui.update_buffers(&gpu.device, &gpu.queue, &mut enc, &jobs, &screen);
+            {
+                let pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("menu"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &view,
+                        resolve_target: None,
+                        ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                });
+                gpu.egui.render(&mut pass.forget_lifetime(), &jobs, &screen);
+            }
+            for id in &full.textures_delta.free {
+                gpu.egui.free_texture(id);
+            }
+            gpu.queue.submit(cmds.into_iter().chain([enc.finish()]));
+        } else {
+            gpu.queue.submit([enc.finish()]);
+        }
         tex.present();
+        self.act(action);
     }
 }
 
@@ -229,6 +337,14 @@ impl ApplicationHandler for App {
                 return;
             }
         }
+        self.egui_state = Some(egui_winit::State::new(
+            self.egui_ctx.clone(),
+            egui::ViewportId::ROOT,
+            &window,
+            Some(window.scale_factor() as f32),
+            None,
+            None,
+        ));
         self.window = Some(window);
         let video = self.settings.video.clone();
         self.apply_video(&video);
@@ -236,6 +352,11 @@ impl ApplicationHandler for App {
     }
 
     fn window_event(&mut self, el: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+        if self.menu.open {
+            if let (Some(state), Some(window)) = (self.egui_state.as_mut(), self.window.as_ref()) {
+                let _ = state.on_window_event(window, &event);
+            }
+        }
         match event {
             WindowEvent::CloseRequested => el.exit(),
             WindowEvent::Resized(size) => {
@@ -251,9 +372,19 @@ impl ApplicationHandler for App {
             }
             WindowEvent::KeyboardInput { event: KeyEvent { physical_key: PhysicalKey::Code(code), state, repeat: false, .. }, .. } => {
                 let name = format!("{code:?}");
-                if name == MENU_KEY {
+                if self.menu.open {
                     if state == ElementState::Pressed {
-                        el.exit();
+                        if self.menu.waiting_for().is_some() {
+                            let mut s = self.settings.clone();
+                            let a = self.menu.capture(Input::Key(name), &mut s);
+                            self.act(a);
+                        } else if name == MENU_KEY {
+                            self.toggle_menu();
+                        }
+                    }
+                } else if name == MENU_KEY {
+                    if state == ElementState::Pressed {
+                        self.toggle_menu();
                     }
                 } else {
                     match state {
@@ -276,6 +407,10 @@ impl ApplicationHandler for App {
     }
 
     fn about_to_wait(&mut self, el: &ActiveEventLoop) {
+        if self.quit {
+            el.exit();
+            return;
+        }
         if let Some(w) = &self.window {
             if Instant::now() >= self.next_frame {
                 w.request_redraw();
@@ -291,13 +426,23 @@ pub fn run(machine: Machine, exec: Box<dyn Executor>, opts: Options) -> Result<(
     let mut app = App {
         machine,
         exec,
+        audio: {
+            let mut a = AudioOut::new();
+            a.volume = opts.settings.audio.volume as f32 / 100.0;
+            a
+        },
         settings: opts.settings,
         scale_override: opts.scale_override,
+        settings_path: opts.settings_path,
+        menu: Menu::new(opts.notices),
+        egui_ctx: egui::Context::default(),
+        egui_state: None,
+        last: None,
+        quit: false,
         window: None,
         gpu: None,
         keys: KeySet::default(),
         gilrs: gilrs::Gilrs::new().ok(),
-        audio: AudioOut::new(),
         next_frame: Instant::now(),
         error: None,
     };

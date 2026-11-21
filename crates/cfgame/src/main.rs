@@ -154,11 +154,13 @@ fn main() -> ExitCode {
     };
     let compile_secs = compile_started.elapsed().as_secs_f64();
     if !args.headless {
-        let (settings, notices) = cfgame::settings::Settings::load(&cfgame::settings::settings_path());
+        let settings_path = cfgame::settings::settings_path();
+        let (settings, notices) = cfgame::settings::Settings::load(&settings_path);
         for n in &notices {
             eprintln!("cfgame: settings: {n}");
         }
-        return match window::run(m, exec, window::Options { settings, scale_override: args.scale }) {
+        let opts = window::Options { settings, settings_path, notices, scale_override: args.scale };
+        return match window::run(m, exec, opts) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
                 eprintln!("cfgame: {e}");
