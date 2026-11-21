@@ -11,12 +11,25 @@ sound. You need your own `.z64`, `.v64` or `.n64` dump of the USA release
 
 ## Status
 
-Milestone 2: when the game starts, its code is translated to native x86-64
-with Cranelift (about 2 seconds, no compiler needed) and runs at full speed:
-about 130 frames per second headless, so a 60 Hz window has plenty of room.
-The recompiled game matches the reference interpreter state for state, frame
-for frame; a verify mode checks every recompiled block against it while the
-game runs.
+Milestone 3: plays like a finished PC game. Controllers work (both players,
+unplug and replug mid-fight), the picture renders at up to 8x (2560x1920)
+with the game's lettering redrawn sharp from vector fonts, and settings and
+controls live in an Esc menu and are remembered. At start-up the game's code
+is translated to native x86-64 with Cranelift (about 2 seconds) and runs at
+full speed: a fight renders at about 90 frames per second at 4x with sharp
+text. The recompiled game matches the reference interpreter state for state.
+
+Choices made on purpose:
+
+- **No compiled code is saved to disk.** The game compiles in memory behind a
+  "Building" screen each time it starts; saving it would need relocatable
+  machine code for a two-second gain.
+- **Arcade mode to the credits is checked by playing it**, not by a script:
+  fixed inputs cannot reliably beat the computer opponents.
+- **The Esc menu pauses the game.** Online play (milestone 5) will need a menu
+  that does not pause a shared match.
+- The clay-dripped display lettering (timer digits, FIGHT!, YOU WIN!) is
+  painted art and stays as the game draws it.
 
 ## Build
 
@@ -29,19 +42,39 @@ cargo build --release -p cfgame
 ## Run
 
 ```
-target\release\cfgame --rom "path\to\Clay Fighter - Sculptor's Cut (USA).z64"
+target\release\cfgame
 ```
 
-Options: `--scale <n>` sets the internal resolution (default 2, that is
-640x480; 3 is 960x720, 4 is 1280x960). `--interpret` runs the reference
-interpreter instead of the recompiled code (about 30 fps); `--verify` checks
-every recompiled block against the interpreter as the game runs (slow; for
-finding recompiler bugs).
+The first time, it asks for your ROM ("Choose ROM...") and checks it: the
+wrong game, another region or a damaged copy is explained in plain words.
+The ROM you choose is remembered. `--rom <path>` plays another ROM for one
+run without changing the remembered one.
 
-Keyboard (controller 1): arrows or W A S D move, K = A, J = B, Space = Z,
-Enter = Start, Q / E = L / R, U I O L = C left / up / right / down,
-Esc quits. Gamepads: the first plays controller 1 with the keyboard, the
-second plays controller 2.
+**Esc** opens the menu (the game pauses): Video (resolution 1x to 8x or
+match the window, 4:3 or stretched, texture filtering, windowed, borderless
+or fullscreen, vsync), Audio (volume), Controls and Text (sharp text on or
+off). Changes apply at once.
+
+**Controls**, rebindable per player in the menu (click a control, then press
+a key or gamepad button; Esc cancels and always opens the menu):
+
+- Player 1: the keyboard and the first gamepad. Arrows or W A S D move,
+  K = A, J = B, Space = Z, Enter = Start, Q / E = L / R,
+  U I O L = C left / up / right / down.
+- Player 2: the second gamepad (or the keyboard, if you turn it on and bind
+  keys).
+- Gamepads: left stick moves (with a dead zone), right stick is the C
+  buttons, south / west = A / B, triggers = Z, bumpers = L / R.
+
+**Settings** are in `cfgame.toml` beside `cfgame.exe`. You can edit it by
+hand: anything it cannot read falls back to the default, and the menu says
+so the first time it opens. The file is only written when you change a
+setting.
+
+Options: `--scale <n>` overrides the resolution for one run.
+`--interpret` runs the reference interpreter instead of the recompiled code
+(about 30 fps); `--verify` checks every recompiled block against the
+interpreter as the game runs (slow; for finding recompiler bugs).
 
 Headless, for measuring without a window:
 
@@ -57,22 +90,29 @@ screenshot named after each of its checkpoints. The scripts in
 `crates/cfgame/tests/scripts/` cover attract mode, a VS match, arcade's first
 fight and the options pages; the format is described in
 `crates/cfgame/src/script.rs`. Screenshots go in `out/`, which git ignores.
+`--sharp-text` draws screenshots with the vector lettering;
+`--dump-glyphs <dir>` writes the textures drawn as rectangles at the
+checkpoints, for authoring `crates/render/glyphs.toml` (they are the game's,
+so use `build/`).
 The run prints what the game did (instructions, RSP tasks, sound loudness per
 second). `CF_LOG_SP=1` logs RSP tasks, `CF_LOG_TEX=1` texture loads.
+
+## Fonts
+
+`crates/render/fonts/`: Archivo Black (the menu lettering) and Almendra Bold
+Italic (the story lettering), both under the SIL Open Font License; the
+licence texts are beside them.
 
 ## Tests
 
 ```
 cargo test --workspace
 set CF_ROM=path\to\your.z64
-cargo test --release -p n64rt -p cfgame -- --ignored
-```
-
-The `--ignored` tests run your ROM: boot, determinism (two runs give the same
-state), exact idle-loop skipping, the recompiled and interpreted engines
-agreeing after every frame (through the menus), verify mode, start-up
-discovery, speed, and the milestone checks. They fail without `CF_ROM`:
-
-```
 cargo test --release -p n64rt -p cfjit -p cfgame -- --ignored --test-threads 1
 ```
+
+The `--ignored` tests run your ROM: boot, controller input, determinism (two
+runs give the same state), exact idle-loop skipping, the recompiled and
+interpreted engines agreeing, verify mode, start-up discovery, speed, the
+scripted sessions through every part of the game, sharp text coverage, and
+the milestone checks. They fail without `CF_ROM`.

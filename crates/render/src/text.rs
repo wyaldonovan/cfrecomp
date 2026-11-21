@@ -223,6 +223,8 @@ pub struct TextStats {
     /// Small textures drawn as rectangles that the table neither names nor
     /// lists as not text.
     pub unknown: std::collections::BTreeSet<u64>,
+    /// The glyph textures redrawn.
+    pub drawn: std::collections::BTreeSet<u64>,
 }
 
 /// Redraws known glyphs from the fonts, caching each rasterised letter by
@@ -328,6 +330,7 @@ impl TextRenderer {
             });
         }
         self.stats.replaced += out.len() as u64;
+        self.stats.drawn.insert(tex.key);
         Some(out)
     }
 

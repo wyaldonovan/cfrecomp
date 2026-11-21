@@ -141,3 +141,16 @@ fn glyph_boxes_finds_quads_and_runs_of_them() {
     }
     assert!(render::text::glyph_boxes(&slanted).is_empty());
 }
+
+#[test]
+fn replaced_letters_are_recorded_by_texture() {
+    let mut h = render::Headless::new(2).unwrap();
+    h.renderer.set_glyph_table(GlyphTable::parse(TABLE).unwrap());
+    h.renderer.set_text_replacement(true);
+    let list = DrawList { cmds: vec![DrawCmd::SetColorImage { addr: 0x10_0000, width: 320, format: 0, size: 2 }, quad(0xA1, 10.0, 20.0), quad(0x77, 30.0, 20.0)], ..Default::default() };
+    h.frame(&[list], &ViSnapshot { origin: 0x10_0000, width: 320, format: 2, ..Default::default() }, &[]);
+    let stats = h.renderer.take_text_stats();
+    assert_eq!(stats.replaced, 1);
+    assert_eq!(stats.drawn.iter().copied().collect::<Vec<_>>(), vec![0xA1]);
+    assert_eq!(stats.unknown.iter().copied().collect::<Vec<_>>(), vec![0x77]);
+}
