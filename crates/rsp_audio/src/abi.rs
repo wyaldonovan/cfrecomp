@@ -169,7 +169,7 @@ impl AudioState {
                     self.set(self.output + i * 4 + 2, rs[i]);
                 }
             }
-            14 => self.polef(rdram, flags, w0 as u16 as i16, w1),
+            14 => self.polef(rdram, flags, w0 as u16, w1),
             15 => self.loop_addr = self.seg(w1),
             _ => {
                 if !self.logged.contains(&((w0 >> 24) as u8)) {
@@ -181,7 +181,10 @@ impl AudioState {
     }
 
     /// VADPCM: 9-byte frames (scale/predictor header, 16 nibbles) to 16
-    /// samples each, order-2 prediction from the codebook.
+    /// samples each, order-2 prediction from the codebook. The output starts
+    /// with the voice's last frame (16 samples, from the state or the loop),
+    /// then the new frames: libultra reads back into that last frame for
+    /// the samples a voice left unused.
     fn adpcm(&mut self, rdram: &mut [u8], flags: u8, w1: u32) {
         let state = self.seg(w1);
         let mut hist = [0i16; 16];
@@ -193,12 +196,17 @@ impl AudioState {
         }
         let mut src = self.input;
         let mut dst = self.output;
+        for (i, h) in hist.iter().enumerate() {
+            self.set(dst + i * 2, *h);
+        }
+        dst += 32;
         let frames = self.count.div_ceil(32);
         let (mut l1, mut l2) = (hist[14], hist[15]);
         let mut last = hist;
         for _ in 0..frames {
             let header = self.dmem[self.d(src)];
-            let scale = (header >> 4) as u32;
+            // Scales above 12 shift by 12, as the microcode does.
+            let scale = ((header >> 4) as u32).min(12);
             let pred = (header & 0xF) as usize;
             let book1: [i32; 8] = std::array::from_fn(|i| self.book[(pred * 16 + i) % 128] as i32);
             let book2: [i32; 8] = std::array::from_fn(|i| self.book[(pred * 16 + 8 + i) % 128] as i32);
@@ -261,48 +269,64 @@ impl AudioState {
         Self::wr16(rdram, state + 8, acc as u16 as i16);
     }
 
-    /// Envelope mixer: input times a ramping volume per side, into dry left/
-    /// right and wet left/right, with exponential ramps toward the targets.
+    /// Envelope mixer: input times a volume per side, into dry left/right
+    /// and, with the aux flag, wet left/right. Each side's volume follows an
+    /// exponential curve toward its target: every 8 samples the curve takes
+    /// one step (times the rate), and the volume moves an eighth of the way
+    /// to it on every sample, so it glides rather than stepping. The state
+    /// (volume, target, rate, the curve, dry and wet) lives at `w1`.
     fn envmixer(&mut self, rdram: &mut [u8], flags: u8, w1: u32) {
         let state = self.seg(w1);
-        let (mut v, target, rate, dry, wet);
+        let (mut value, target, rate, mut curve, dry, wet): ([i64; 2], [i64; 2], [i64; 2], [i64; 2], i32, i32);
+        let r32 = |rd: &[u8], o: usize| ((Self::rd16(rd, state + o) as u16 as u32) << 16 | Self::rd16(rd, state + o + 2) as u16 as u32) as i32;
         if flags & A_INIT != 0 {
-            v = [(self.vol[0] as i64) << 16, (self.vol[1] as i64) << 16];
+            value = [(self.vol[0] as i64) << 16, (self.vol[1] as i64) << 16];
             target = [(self.target[0] as i64) << 16, (self.target[1] as i64) << 16];
             rate = [self.rate[0] as i64, self.rate[1] as i64];
+            curve = [(self.vol[0] as i32).wrapping_mul(self.rate[0]) as i64, (self.vol[1] as i32).wrapping_mul(self.rate[1]) as i64];
             dry = self.dry as i32;
             wet = self.wet as i32;
         } else {
-            let r32 = |o: usize| ((Self::rd16(rdram, state + o) as u16 as u32) << 16 | Self::rd16(rdram, state + o + 2) as u16 as u32) as i32;
-            v = [r32(0) as i64, r32(4) as i64];
-            target = [r32(8) as i64, r32(12) as i64];
-            rate = [r32(16) as i64, r32(20) as i64];
+            value = [r32(rdram, 0) as i64, r32(rdram, 4) as i64];
+            target = [r32(rdram, 8) as i64, r32(rdram, 12) as i64];
+            rate = [r32(rdram, 16) as i64, r32(rdram, 20) as i64];
+            curve = [r32(rdram, 28) as i64, r32(rdram, 32) as i64];
             dry = Self::rd16(rdram, state + 24) as i32;
             wet = Self::rd16(rdram, state + 26) as i32;
         }
+        // A side still moving has a non-zero step until it reaches its target.
+        let mut step = [target[0] - value[0], target[1] - value[1]];
         let outs = [self.output, self.dry_right, self.wet_left, self.wet_right];
+        let n_outs = if flags & A_AUX != 0 { 4 } else { 2 };
         for i in 0..self.count / 2 {
-            if i % 8 == 0 && i > 0 {
+            if i % 8 == 0 {
                 for s in 0..2 {
-                    if v[s] != target[s] {
-                        let up = rate[s] > 0x1_0000;
-                        let n = (v[s] * rate[s]) >> 16;
-                        v[s] = if (up && n >= target[s]) || (!up && n <= target[s]) || n == v[s] { target[s] } else { n };
+                    if step[s] != 0 {
+                        curve[s] = ((curve[s] as i32 as i64 * rate[s] as i32 as i64) >> 16) as i32 as i64;
+                        step[s] = (curve[s] - value[s]) >> 3;
                     }
                 }
             }
+            let mut vol = [0i32; 2];
+            for s in 0..2 {
+                value[s] += step[s];
+                let reached = if step[s] <= 0 { value[s] <= target[s] } else { value[s] >= target[s] };
+                if reached {
+                    value[s] = target[s];
+                    step[s] = 0;
+                }
+                vol[s] = (value[s] >> 16) as i16 as i32;
+            }
+            let gains = [
+                clamp16((vol[0] * dry + 0x4000) >> 15) as i32,
+                clamp16((vol[1] * dry + 0x4000) >> 15) as i32,
+                clamp16((vol[0] * wet + 0x4000) >> 15) as i32,
+                clamp16((vol[1] * wet + 0x4000) >> 15) as i32,
+            ];
             let x = self.get(self.input + i * 2) as i32;
-            let l = (x * (v[0] >> 16) as i32) >> 15;
-            let r = (x * (v[1] >> 16) as i32) >> 15;
-            for (k, o) in outs.iter().enumerate() {
-                let (side, gain) = match k {
-                    0 => (l, dry),
-                    1 => (r, dry),
-                    2 => (l, wet),
-                    _ => (r, wet),
-                };
-                let a = o + i * 2;
-                let mixed = self.get(a) as i32 + ((side * gain) >> 15);
+            for k in 0..n_outs {
+                let a = outs[k] + i * 2;
+                let mixed = self.get(a) as i32 + ((x * gains[k]) >> 15);
                 self.set(a, clamp16(mixed));
             }
         }
@@ -311,39 +335,51 @@ impl AudioState {
             Self::wr16(rd, state + o, (u >> 16) as u16 as i16);
             Self::wr16(rd, state + o + 2, u as u16 as i16);
         };
-        w32(rdram, 0, v[0]);
-        w32(rdram, 4, v[1]);
+        w32(rdram, 0, value[0]);
+        w32(rdram, 4, value[1]);
         w32(rdram, 8, target[0]);
         w32(rdram, 12, target[1]);
         w32(rdram, 16, rate[0]);
         w32(rdram, 20, rate[1]);
         Self::wr16(rdram, state + 24, dry as i16);
         Self::wr16(rdram, state + 26, wet as i16);
+        w32(rdram, 28, curve[0]);
+        w32(rdram, 32, curve[1]);
     }
 
-    /// Two-pole filter with the codebook as coefficients, input scaled by
-    /// `gain` (Q14). History (last 2 outputs) at `w1`.
-    fn polef(&mut self, rdram: &mut [u8], flags: u8, gain: i16, w1: u32) {
+    /// Two-pole filter in Q14 with the codebook as coefficients (h1, h2),
+    /// 8 samples at a time: each output is the input times `gain`, plus h1
+    /// and h2 times the previous group's last two outputs, plus the earlier
+    /// inputs of the group through h2 scaled by `gain`, shifted down 14.
+    /// History (the last two outputs) at `w1`.
+    fn polef(&mut self, rdram: &mut [u8], flags: u8, gain: u16, w1: u32) {
+        if self.count == 0 {
+            return;
+        }
         let state = self.seg(w1);
-        let (mut l1, mut l2): (i16, i16) = (0, 0);
+        let (mut l1, mut l2): (i64, i64) = (0, 0);
         if flags & A_INIT == 0 {
-            l1 = Self::rd16(rdram, state + 28);
-            l2 = Self::rd16(rdram, state + 30);
+            l1 = Self::rd16(rdram, state + 28) as i64;
+            l2 = Self::rd16(rdram, state + 30) as i64;
         }
-        let book1: [i32; 8] = std::array::from_fn(|i| self.book[i] as i32);
-        let book2: [i32; 8] = std::array::from_fn(|i| self.book[8 + i] as i32);
-        let mut last = [0i16; 16];
+        let gain = gain as i64;
+        let h1: [i64; 8] = std::array::from_fn(|i| self.book[i] as i64);
+        let h2: [i64; 8] = std::array::from_fn(|i| self.book[8 + i] as i64);
+        let h2g: [i64; 8] = std::array::from_fn(|i| ((h2[i] * gain) >> 14) as i16 as i64);
         for g in 0..self.count.div_ceil(16) {
-            let ix: [i32; 8] = std::array::from_fn(|j| (self.get(self.input + (g * 8 + j) * 2) as i32 * gain as i32) >> 14);
-            for j in 0..8 {
-                let s = predict(j, &ix, &book1, &book2, l1, l2);
-                self.set(self.output + (g * 8 + j) * 2, s);
-                last[j + 8 * (g % 2)] = s;
+            let x: [i64; 8] = std::array::from_fn(|j| self.get(self.input + (g * 8 + j) * 2) as i64);
+            let mut out = [0i16; 8];
+            for i in 0..8 {
+                let mut acc = x[i] * gain + h1[i] * l1 + h2[i] * l2;
+                for j in 0..i {
+                    acc += h2g[j] * x[i - 1 - j];
+                }
+                out[i] = (acc >> 14).clamp(i16::MIN as i64, i16::MAX as i64) as i16;
+                self.set(self.output + (g * 8 + i) * 2, out[i]);
             }
-            l1 = last[6 + 8 * (g % 2)];
-            l2 = last[7 + 8 * (g % 2)];
+            (l1, l2) = (out[6] as i64, out[7] as i64);
         }
-        Self::wr16(rdram, state + 28, l1);
-        Self::wr16(rdram, state + 30, l2);
+        Self::wr16(rdram, state + 28, l1 as i16);
+        Self::wr16(rdram, state + 30, l2 as i16);
     }
 }

@@ -153,10 +153,12 @@ fn adpcm_decodes_a_frame_with_a_zero_codebook() {
     c.push(loadbuff(0x2000));
     c.push(setbuff(0x100, 0x200, 32));
     c.push((0x0101_0000, 0x5000)); // A_INIT, state at 0x5000
-    c.extend(save_from(0x200, 16));
+    c.extend(save_from(0x200, 32));
     m.run(&mut st, &c);
     let want: Vec<i16> = [1, 2, 3, 4, 5, 6, 7, -1, 1, 2, 3, 4, 5, 6, 7, -1].iter().map(|n| n * 4).collect();
-    assert_eq!(m.get16(0x3000, 16), want);
+    // The output starts with the (cleared) last frame; the decoded frame follows.
+    assert_eq!(m.get16(0x3000, 16), vec![0; 16]);
+    assert_eq!(m.get16(0x3020, 16), want);
     // The last 16 samples are saved as the next frame's history.
     assert_eq!(m.get16(0x5000, 16), want);
 }
@@ -181,7 +183,7 @@ fn adpcm_uses_the_predictor_history() {
         loadbuff(0x2000),
         setbuff(0x100, 0x200, 32),
         (0x0100_0000, 0x5000), // not A_INIT: state from 0x5000
-        setbuff(0, 0x200, 2),
+        setbuff(0, 0x220, 2),
         savebuff(0x3000),
     ];
     m.run(&mut st, &c);
@@ -276,10 +278,10 @@ fn adpcm_and_polef_saturate_instead_of_overflowing() {
         loadbuff(0x2000),
         setbuff(0x100, 0x200, 32),
         (0x0100_0000, 0x5000),
-        setbuff(0, 0x200, 32),
+        setbuff(0, 0x220, 32),
         savebuff(0x3000),
         // The pole filter over the decoded (saturated) samples, gain max.
-        setbuff(0x200, 0x300, 32),
+        setbuff(0x220, 0x300, 32),
         (0x0E00_7FFF, 0x5100),
         setbuff(0, 0x300, 32),
         savebuff(0x3100),
@@ -287,4 +289,159 @@ fn adpcm_and_polef_saturate_instead_of_overflowing() {
     m.run(&mut st, &c);
     assert!(m.get16(0x3000, 16).iter().all(|&s| s == i16::MAX), "adpcm saturated: {:?}", m.get16(0x3000, 16));
     assert!(m.get16(0x3100, 16).iter().all(|&s| s == i16::MAX), "polef saturated: {:?}", m.get16(0x3100, 16));
+}
+
+/// Scales above 12 shift by 12, as the microcode does: they used to shift
+/// by up to 15 and blow those frames up to the ceiling (crackle).
+#[test]
+fn adpcm_scales_above_12_shift_by_12() {
+    let mut m = Mem::new();
+    let mut st = AudioState::default();
+    let frame = [0xD0u8, 0x12, 0x34, 0x56, 0x7F, 0x12, 0x34, 0x56, 0x7F]; // scale 13
+    m.0[0x2000..0x2009].copy_from_slice(&frame);
+    let mut c = vec![(0x0B00_0020, 0x4000)];
+    c.push(setbuff(0x100, 0, 9));
+    c.push(loadbuff(0x2000));
+    c.push(setbuff(0x100, 0x200, 32));
+    c.push((0x0101_0000, 0x5000));
+    c.extend(save_from(0x220, 16));
+    m.run(&mut st, &c);
+    let want: Vec<i16> = [1, 2, 3, 4, 5, 6, 7, -1, 1, 2, 3, 4, 5, 6, 7, -1].iter().map(|n| n * 4096).collect();
+    assert_eq!(m.get16(0x3000, 16), want);
+}
+
+/// An envelope mixer run of `n` samples of 0x7FFF into dry left at 0x200;
+/// returns dry left. `init` sets volume 0x1000 ramping toward 0x7000 at x1.125
+/// per 8 samples; without it the run carries on from the state at 0x5000.
+fn ramp_run(m: &mut Mem, st: &mut AudioState, init: bool, aux: bool, n: usize) -> Vec<i16> {
+    let mut c = load_to(m, 0x100, &vec![0x7FFF; n]);
+    for at in [0x200, 0x300, 0x400, 0x500] {
+        c.push(clearbuff(at, n as u32 * 2));
+    }
+    c.push((0x0906_1000, 0)); // A_VOL | A_LEFT: 0x1000
+    c.push((0x0904_1000, 0)); // A_VOL right
+    c.push((0x0902_7000, 0x0001_2000)); // A_LEFT target 0x7000, rate 1.125
+    c.push((0x0900_7000, 0x0001_2000));
+    c.push((0x0908_7FFF, 0x7FFF)); // dry, wet
+    c.push((0x0808_0300, (0x400 << 16) | 0x500));
+    c.push(setbuff(0x100, 0x200, n as u32 * 2));
+    let flags = (init as u32) | if aux { 0x08 } else { 0 };
+    c.push((0x0300_0000 | (flags << 16), 0x5000));
+    c.extend(save_from(0x200, n));
+    m.run(st, &c);
+    m.get16(0x3000, n)
+}
+
+/// The volume moves every sample, not in steps every 8 (zipper buzz), and
+/// carries on smoothly into the next task.
+#[test]
+fn envmixer_volume_ramps_every_sample() {
+    let mut m = Mem::new();
+    let mut st = AudioState::default();
+    let first = ramp_run(&mut m, &mut st, true, true, 64);
+    for i in 1..64 {
+        assert!(first[i] > first[i - 1], "sample {i}: {} after {}: {first:?}", first[i], first[i - 1]);
+    }
+    let next = ramp_run(&mut m, &mut st, false, true, 64);
+    assert!(next[0] > first[63] && next[0] - first[63] < 400, "{} then {}", first[63], next[0]);
+    assert!(next[63] > next[0]);
+}
+
+/// Without the aux flag only the dry outputs are written.
+#[test]
+fn envmixer_without_aux_leaves_the_wet_buffers() {
+    let mut m = Mem::new();
+    let mut st = AudioState::default();
+    let dry = ramp_run(&mut m, &mut st, true, false, 16);
+    assert!(dry.iter().all(|&s| s > 0));
+    let c = vec![setbuff(0, 0x400, 32), savebuff(0x3100)];
+    m.run(&mut st, &c);
+    assert!(m.get16(0x3100, 16).iter().all(|&s| s == 0), "wet left written: {:?}", m.get16(0x3100, 16));
+}
+
+/// The pole filter works in Q14, as the microcode does: feedback of 0.5
+/// (0x2000) halves the last output. It used the ADPCM predictor's Q11 and
+/// fed back eight times too much, so the reverb's low-pass rang and
+/// saturated (a buzz on everything).
+#[test]
+fn polef_feedback_is_q14() {
+    let mut m = Mem::new();
+    let mut st = AudioState::default();
+    // Coefficients: h1 all 0x2000 (0.5), h2 all zero.
+    let mut book = vec![0x2000i16; 8];
+    book.extend([0i16; 8]);
+    m.put16(0x4000, &book);
+    let mut c = vec![(0x0B00_0020, 0x4000)];
+    // First run (init), gain 1.0: the output is the input, whose 7th
+    // sample (the feedback history) is 1000.
+    c.extend(load_to(&mut m, 0x100, &[0, 0, 0, 0, 0, 0, 1000, 0]));
+    c.push(setbuff(0x100, 0x200, 16));
+    c.push((0x0E01_4000, 0x5000));
+    c.extend(save_from(0x200, 8));
+    m.run(&mut st, &c);
+    assert_eq!(m.get16(0x3000, 8), vec![0, 0, 0, 0, 0, 0, 1000, 0]);
+    // Second run over silence: every output is 0.5 x 1000.
+    let mut c = load_to(&mut m, 0x100, &[0; 8]);
+    c.push(setbuff(0x100, 0x200, 16));
+    c.push((0x0E00_4000, 0x5000));
+    c.extend(save_from(0x200, 8));
+    m.run(&mut st, &c);
+    assert_eq!(m.get16(0x3000, 8), vec![500; 8]);
+}
+
+/// Resampling a smooth sine in chunks, driven the way libultra's resampler
+/// drives the microcode (the CPU works out how many new input samples each
+/// chunk needs from a float position, and supplies exactly those): the
+/// joined output stays smooth. Splices here were crackle.
+#[test]
+fn resampling_in_chunks_joins_seamlessly() {
+    for ratio in [0.73f64, 1.0, 1.37, 1.9] {
+        let mut m = Mem::new();
+        let mut st = AudioState::default();
+        let wave = |i: usize| (10000.0 * (i as f64 * std::f64::consts::TAU / 97.0).sin()) as i16;
+        let incr = (ratio * 32768.0) as u32; // the pitch the CPU sends
+        let ratio = incr as f64 / 32768.0;
+        let (mut delta, mut next_in) = (0.0f64, 0usize);
+        let mut out = Vec::new();
+        for call in 0..40 {
+            let n_out = 184;
+            let fin = delta + ratio * n_out as f64;
+            let n_in = fin as usize;
+            delta = fin - n_in as f64;
+            let input: Vec<i16> = (next_in..next_in + n_in).map(wave).collect();
+            next_in += n_in;
+            let mut c = load_to(&mut m, 0x200, &input);
+            c.push(setbuff(0x200, 0x600, n_out as u32 * 2));
+            c.push((0x0500_0000 | if call == 0 { 0x0001_0000 } else { 0 } | incr, 0x5000));
+            c.extend(save_from(0x600, n_out));
+            m.run(&mut st, &c);
+            out.extend(m.get16(0x3000, n_out));
+        }
+        let worst = out.windows(2).skip(8).map(|w| (w[1] as i32 - w[0] as i32).abs()).max().unwrap();
+        let smooth = (10000.0 * std::f64::consts::TAU / 97.0 * ratio * 1.2) as i32 + 50;
+        assert!(worst <= smooth, "ratio {ratio}: a step of {worst} (a smooth wave steps at most {smooth})");
+    }
+}
+
+/// The decoder's output starts with the voice's saved last frame (16
+/// samples), then the newly decoded frames, as the microcode lays it out:
+/// libultra points the resampler back into that last frame to pick up the
+/// samples a voice left unused. Writing the new frames first shifted every
+/// voice by 16 samples (a splice at every chunk, the crackle).
+#[test]
+fn adpcm_output_starts_with_the_saved_last_frame() {
+    let mut m = Mem::new();
+    let mut st = AudioState::default();
+    let last: Vec<i16> = (1..=16).map(|i| i * 100).collect();
+    m.put16(0x5000, &last);
+    m.0[0x2000..0x2009].copy_from_slice(&[0x00, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11]);
+    let mut c = vec![(0x0B00_0020, 0x4000)];
+    c.push(setbuff(0x100, 0, 9));
+    c.push(loadbuff(0x2000));
+    c.push(setbuff(0x100, 0x200, 32));
+    c.push((0x0100_0000, 0x5000)); // continuing: the last frame from 0x5000
+    c.extend(save_from(0x200, 32));
+    m.run(&mut st, &c);
+    assert_eq!(m.get16(0x3000, 16), last, "the saved last frame comes first");
+    assert_eq!(m.get16(0x3020, 16), vec![1; 16], "then the decoded frame");
 }
