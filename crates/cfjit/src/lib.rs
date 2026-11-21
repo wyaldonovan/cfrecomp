@@ -9,12 +9,13 @@ mod ctx;
 mod discover;
 mod emit;
 mod helpers;
+mod mem;
 mod verify;
 
 pub use ctx::JitCtx;
 pub use discover::discover;
 pub use verify::Verify;
-pub use emit::{block_shape, emits_natively, BlockFn, Compiler, Insn};
+pub use emit::{block_shape, emits_natively, BlockFn, Compiler, Insn, CODE_ARENA};
 
 use cfinterp::Cpu;
 use n64rt::bus::{CODE_LINE_BITS, RDRAM_SIZE};
@@ -30,7 +31,9 @@ struct Compiled {
 
 pub struct Jit {
     compiler: Compiler,
-    /// Compiled code by RDRAM word index, for the lookup on every block.
+    /// Compiled kseg0 code by RDRAM word index, for the lookup on every
+    /// block. Only kseg0: code depends on its virtual address (links, branch
+    /// targets, EPC), so a kseg1 alias has its own block, found in `blocks`.
     table: Vec<Option<BlockFn>>,
     /// Run several blocks per call when nothing happens between them.
     pub chain: bool,
@@ -49,12 +52,25 @@ pub struct Jit {
     pub handed_over: u64,
     /// Blocks compiled by `precompile`.
     pub precompiled: u64,
+    /// Times the code memory was rebuilt with only the live blocks.
+    pub rebuilds: u64,
+    /// The arena size for the next rebuild.
+    arena: usize,
 }
+
+/// Room kept free in the arena for one more block (a block is at most a
+/// few tens of KB; compiling it alone costs a fresh page-aligned segment).
+const BLOCK_ROOM: usize = 1 << 20;
 
 impl Default for Jit {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// Whether a code address is in kseg0 (the segment the block table holds).
+fn is_kseg0(pc: u64) -> bool {
+    (pc as u32) & 0xE000_0000 == 0x8000_0000
 }
 
 /// The physical RDRAM address of a kseg0/kseg1 code address, if it is one.
@@ -85,12 +101,20 @@ impl Jit {
             invalidated_blocks: 0,
             handed_over: 0,
             precompiled: 0,
+            rebuilds: 0,
+            arena: CODE_ARENA,
         }
     }
 
     /// Blocks compiled so far.
     pub fn compiled_blocks(&self) -> u64 {
         self.compiler.compiled()
+    }
+
+    /// Block start addresses held in the per-line lists (bounded by the
+    /// blocks that exist, however often code changes).
+    pub fn tracked_block_keys(&self) -> usize {
+        self.lines.values().map(|v| v.len()).sum()
     }
 
     /// Instructions emitted natively / as helper calls, over all blocks.
@@ -139,8 +163,10 @@ impl Jit {
 
     /// Forgets every compiled block (the code at those addresses changed).
     pub fn forget_blocks(&mut self) {
-        for c in self.blocks.values() {
-            self.table[c.pa / 4] = None;
+        for (&key, c) in &self.blocks {
+            if is_kseg0(key as u64) {
+                self.table[c.pa / 4] = None;
+            }
         }
         self.blocks.clear();
         self.lines.clear();
@@ -159,18 +185,59 @@ impl Jit {
     fn block(&mut self, pc: u64, bus: &mut N64Bus) -> BlockFn {
         let key = pc as u32;
         if let Some(c) = self.blocks.get(&key) {
-            if let Some(pa) = code_pa(pc) {
-                if self.table[pa / 4].is_none() {
-                    // kseg0 and kseg1 aliases share the table slot.
-                    self.table[pa / 4] = Some(c.code);
-                }
-            }
             return c.code;
+        }
+        let (used, size) = self.compiler.code_bytes();
+        if used + BLOCK_ROOM > size {
+            self.rebuild(bus);
         }
         let insns = Self::shape(pc, bus);
         let code = self.compiler.compile(&insns);
         self.install(pc, &insns, code, bus);
         code
+    }
+
+    /// Compiles the live blocks again, together, into fresh code memory and
+    /// frees the old: code that keeps changing leaves its dead blocks there.
+    /// Only called where no compiled code is running.
+    fn rebuild(&mut self, bus: &mut N64Bus) {
+        let mut live: Vec<(u32, Vec<u32>)> = self.blocks.iter().map(|(&k, c)| (k, c.words.clone())).collect();
+        live.sort_unstable_by_key(|(k, _)| *k);
+        // The shapes from the words each block was compiled from: the same
+        // blocks, only their memory moves.
+        let shapes: Vec<Vec<Insn>> = live
+            .iter()
+            .map(|(k, words)| {
+                let pc = *k as i32 as i64 as u64;
+                block_shape(pc, |a| words.get((a.wrapping_sub(pc) / 4) as usize).copied())
+            })
+            .collect();
+        let mut fresh = Compiler::with_arena(self.arena);
+        fresh.journal = self.compiler.journal;
+        fresh.plant_addu_as_subu = self.compiler.plant_addu_as_subu;
+        let codes = fresh.compile_many(&shapes);
+        fresh.count = self.compiler.count;
+        fresh.native_insns = self.compiler.native_insns;
+        fresh.helper_insns = self.compiler.helper_insns;
+        let old = std::mem::replace(&mut self.compiler, fresh);
+        self.forget_blocks();
+        // SAFETY: every pointer to the old code was in the maps and table
+        // just cleared, and no block is running: rebuilds happen between blocks.
+        unsafe { old.free() };
+        for (((pc, _), insns), code) in live.iter().zip(&shapes).zip(codes) {
+            self.install(*pc as i32 as i64 as u64, insns, code, bus);
+        }
+        self.rebuilds += 1;
+        // Live code past half the arena: give the next one more room.
+        let (used, size) = self.compiler.code_bytes();
+        if used * 2 > size {
+            self.arena = size * 2;
+        }
+    }
+
+    /// Bytes of code memory in use, and the current arena's size.
+    pub fn code_bytes(&self) -> (usize, usize) {
+        self.compiler.code_bytes()
     }
 
     /// Records a compiled block and marks its code lines.
@@ -182,17 +249,20 @@ impl Jit {
         let last = (pa + 4 * words.len().max(1) - 1) >> CODE_LINE_BITS;
         for line in first..=last {
             bus.code_lines[line] = 1;
-            self.lines.entry(line as u32).or_default().push(key);
+            let keys = self.lines.entry(line as u32).or_default();
+            if !keys.contains(&key) {
+                keys.push(key);
+            }
         }
         self.blocks.insert(key, Compiled { code, words, pa });
-        if self.table[pa / 4].is_none() {
+        if is_kseg0(pc) {
             self.table[pa / 4] = Some(code);
         }
     }
 
     /// Drops the blocks whose code changed in the lines written since the
     /// last look, and marks the lines of the rest again.
-    fn revalidate(&mut self, bus: &mut N64Bus) {
+    pub(crate) fn revalidate(&mut self, bus: &mut N64Bus) {
         let dirty = std::mem::take(&mut bus.dirty_lines);
         for line in dirty {
             let Some(keys) = self.lines.remove(&line) else { continue };
@@ -204,7 +274,9 @@ impl Jit {
                     keep.push(key);
                 } else {
                     if let Some(c) = self.blocks.remove(&key) {
-                        self.table[c.pa / 4] = None;
+                        if is_kseg0(key as u64) {
+                            self.table[c.pa / 4] = None;
+                        }
                     }
                     self.loops.clear();
                     self.invalidated_blocks += 1;
@@ -237,9 +309,10 @@ impl Jit {
         if !bus.dirty_lines.is_empty() {
             self.revalidate(bus);
         }
-        let f = match code_pa(pc).and_then(|pa| self.table[pa / 4]) {
-            Some(f) if (pc as u32) & 0xE000_0000 == 0x8000_0000 || self.blocks.contains_key(&(pc as u32)) => f,
-            _ => self.block(pc, bus),
+        let cached = if is_kseg0(pc) { code_pa(pc).and_then(|pa| self.table[pa / 4]) } else { None };
+        let f = match cached {
+            Some(f) => f,
+            None => self.block(pc, bus),
         };
         let start = cpu.cycles;
         let mut ctx = JitCtx {

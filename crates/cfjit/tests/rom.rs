@@ -157,7 +157,10 @@ fn most_code_is_compiled_before_it_runs() {
         m.run_frame_with(script(f), &mut jit);
     }
     let late = jit.compiled_blocks() - pre;
+    let (used, arena) = jit.code_bytes();
     println!("precompiled {pre} blocks in {secs:.2} s; {late} compiled late over 4000 frames");
+    println!("code memory {:.1} MB of a {} MB arena, {} rebuilds", used as f64 / 1048576.0, arena >> 20, jit.rebuilds);
+    assert!(used * 2 < arena, "the game's code fills over half the code arena");
     assert!((late as f64) < 0.10 * (pre + late) as f64, "{late} late of {}", pre + late);
 }
 

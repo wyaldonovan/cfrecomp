@@ -63,8 +63,13 @@ impl Executor for Verify {
     fn run_block(&mut self, cpu: &mut Cpu, bus: &mut N64Bus, limit: u64) -> Ran {
         let pc = cpu.pc();
         let top = pc as u32;
+        // Writes since the last block may have changed compiled code: settle
+        // that first, so only a block that itself writes code goes unchecked.
+        if !bus.dirty_lines.is_empty() {
+            self.jit.revalidate(bus);
+        }
         let event_soon = bus.next_event().is_some_and(|t| t <= cpu.cycles + BLOCK_MAX as u64 + 2);
-        if code_pa(pc).is_none() || event_soon || !bus.dirty_lines.is_empty() {
+        if code_pa(pc).is_none() || event_soon {
             self.unverifiable += 1;
             return Interp.run_block(cpu, bus, limit);
         }

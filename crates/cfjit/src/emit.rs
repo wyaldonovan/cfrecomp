@@ -18,6 +18,8 @@ use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{Linkage, Module};
 use std::mem::offset_of;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use vr4300::{decode, Op};
 
 /// A compiled block: `extern "C" fn(*mut JitCtx)`.
@@ -136,11 +138,18 @@ fn is_native_branch(op: &Op) -> bool {
     )
 }
 
+/// Code memory reserved per compiler, by default: the game's start-up
+/// compile takes about 18.5 MB, so this leaves room for late blocks.
+pub const CODE_ARENA: usize = 64 << 20;
+
 pub struct Compiler {
     module: JITModule,
     ctx: Context,
     fctx: FunctionBuilderContext,
-    count: u64,
+    pub(crate) count: u64,
+    /// Bytes of the arena handed out so far, and the arena's size.
+    used: Arc<AtomicUsize>,
+    arena: usize,
     /// Instructions emitted natively / as helper calls, over all blocks.
     pub native_insns: u64,
     pub helper_insns: u64,
@@ -947,6 +956,11 @@ impl Emit<'_> {
 
 impl Compiler {
     pub fn new() -> Compiler {
+        Compiler::with_arena(CODE_ARENA)
+    }
+
+    /// A compiler whose code lives in an arena of `bytes`.
+    pub fn with_arena(bytes: usize) -> Compiler {
         let mut flags = settings::builder();
         flags.set("opt_level", "speed").expect("known flag");
         flags.set("is_pic", "false").expect("known flag");
@@ -954,13 +968,18 @@ impl Compiler {
             .expect("this CPU is supported by Cranelift")
             .finish(settings::Flags::new(flags))
             .expect("a valid ISA");
-        let module = JITModule::new(JITBuilder::with_isa(isa, cranelift_module::default_libcall_names()));
+        let used = Arc::new(AtomicUsize::new(0));
+        let mut builder = JITBuilder::with_isa(isa, cranelift_module::default_libcall_names());
+        builder.memory_provider(Box::new(crate::mem::CountedArena::new(bytes, used.clone())));
+        let module = JITModule::new(builder);
         let ctx = module.make_context();
         Compiler {
             module,
             ctx,
             fctx: FunctionBuilderContext::new(),
             count: 0,
+            used,
+            arena: bytes,
             native_insns: 0,
             helper_insns: 0,
             journal: false,
@@ -971,6 +990,20 @@ impl Compiler {
     /// Blocks compiled so far.
     pub fn compiled(&self) -> u64 {
         self.count
+    }
+
+    /// Bytes of code memory used, and the arena's size.
+    pub fn code_bytes(&self) -> (usize, usize) {
+        (self.used.load(Ordering::Relaxed), self.arena)
+    }
+
+    /// Frees all of this compiler's code memory.
+    ///
+    /// # Safety
+    /// No block it compiled may run again, nor be running now.
+    pub unsafe fn free(self) {
+        // SAFETY: as the caller guarantees.
+        unsafe { self.module.free_memory() };
     }
 
     /// Compiles one block and makes it executable.
