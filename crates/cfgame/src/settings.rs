@@ -1,0 +1,201 @@
+//! The settings file, `cfgame.toml` beside the game.
+//!
+//! Loading never fails and never writes: a missing file gives the defaults,
+//! and anything unreadable, out of range or unknown falls back field by
+//! field with a notice for the menu to show. The file is written only when
+//! the player changes a setting.
+
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+use toml::{Table, Value};
+
+#[derive(Clone, Debug, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    /// The player's ROM, remembered after the first run.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rom: Option<PathBuf>,
+    pub video: Video,
+    pub audio: Audio,
+    pub controls: Controls,
+    pub text: Text,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Scale {
+    /// 1..=8 times the game's 320x240.
+    Fixed(u32),
+    /// As sharp as the window allows (up to 8x).
+    MatchWindow,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Aspect {
+    /// 4:3 with black bars.
+    Bars,
+    Stretch,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Filter {
+    /// The game's own choice per texture.
+    Game,
+    Sharp,
+    Smooth,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WindowMode {
+    Windowed,
+    Borderless,
+    Fullscreen,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Video {
+    pub scale: Scale,
+    pub aspect: Aspect,
+    pub filter: Filter,
+    pub vsync: bool,
+    pub window: WindowMode,
+}
+
+impl Default for Video {
+    fn default() -> Self {
+        Video { scale: Scale::Fixed(2), aspect: Aspect::Bars, filter: Filter::Game, vsync: true, window: WindowMode::Windowed }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Audio {
+    /// 0..=100.
+    pub volume: u8,
+}
+
+impl Default for Audio {
+    fn default() -> Self {
+        Audio { volume: 80 }
+    }
+}
+
+/// Bindings for both players (filled in by the controls module).
+#[derive(Clone, Debug, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Controls {}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Text {
+    /// Redraw the game's text from a sharp font.
+    pub replace: bool,
+}
+
+impl Default for Text {
+    fn default() -> Self {
+        Text { replace: true }
+    }
+}
+
+/// `cfgame.toml` beside the executable.
+pub fn settings_path() -> PathBuf {
+    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("cfgame"));
+    exe.with_file_name("cfgame.toml")
+}
+
+fn name(section: &str, key: &str) -> String {
+    if section.is_empty() {
+        key.to_string()
+    } else {
+        format!("{section}.{key}")
+    }
+}
+
+/// Reads one field: absent keeps the default silently; unreadable or
+/// rejected by `valid` keeps the default with a notice.
+fn field<T: DeserializeOwned>(t: &Table, section: &str, key: &str, into: &mut T, valid: impl Fn(&T) -> bool, notices: &mut Vec<String>) {
+    let Some(v) = t.get(key) else { return };
+    match v.clone().try_into::<T>() {
+        Ok(x) if valid(&x) => *into = x,
+        _ => notices.push(format!("{} = {v} is not a setting we understand; using the default", name(section, key))),
+    }
+}
+
+fn unknown(t: &Table, section: &str, known: &[&str], notices: &mut Vec<String>) {
+    for k in t.keys().filter(|k| !known.contains(&k.as_str())) {
+        notices.push(format!("{} is not a setting we know; ignored", name(section, k)));
+    }
+}
+
+/// The section's table, or a notice when it is something else.
+fn section<'a>(t: &'a Table, key: &str, notices: &mut Vec<String>) -> Option<&'a Table> {
+    match t.get(key) {
+        None => None,
+        Some(Value::Table(s)) => Some(s),
+        Some(_) => {
+            notices.push(format!("{key} should be a [{key}] section; using its defaults"));
+            None
+        }
+    }
+}
+
+impl Settings {
+    pub fn load(path: &Path) -> (Settings, Vec<String>) {
+        let mut s = Settings::default();
+        let mut notices = Vec::new();
+        let text = match std::fs::read_to_string(path) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (s, notices),
+            Err(e) => {
+                notices.push(format!("could not read {}: {e}; using the default settings", path.display()));
+                return (s, notices);
+            }
+        };
+        let t: Table = match text.parse() {
+            Ok(t) => t,
+            Err(e) => {
+                let first = e.to_string().lines().next().unwrap_or("").to_string();
+                notices.push(format!("{} is not a settings file we can read ({first}); using the default settings", path.display()));
+                return (s, notices);
+            }
+        };
+        let n = &mut notices;
+        unknown(&t, "", &["rom", "video", "audio", "controls", "text"], n);
+        field(&t, "", "rom", &mut s.rom, |_| true, n);
+        if let Some(v) = section(&t, "video", n) {
+            unknown(v, "video", &["scale", "aspect", "filter", "vsync", "window"], n);
+            field(v, "video", "scale", &mut s.video.scale, |x| !matches!(x, Scale::Fixed(k) if !(1..=8).contains(k)), n);
+            field(v, "video", "aspect", &mut s.video.aspect, |_| true, n);
+            field(v, "video", "filter", &mut s.video.filter, |_| true, n);
+            field(v, "video", "vsync", &mut s.video.vsync, |_| true, n);
+            field(v, "video", "window", &mut s.video.window, |_| true, n);
+        }
+        if let Some(a) = section(&t, "audio", n) {
+            unknown(a, "audio", &["volume"], n);
+            field(a, "audio", "volume", &mut s.audio.volume, |v| *v <= 100, n);
+        }
+        if let Some(c) = section(&t, "controls", n) {
+            match Value::Table(c.clone()).try_into::<Controls>() {
+                Ok(x) => s.controls = x,
+                Err(_) => n.push("controls could not be read; using the default controls".into()),
+            }
+        }
+        if let Some(x) = section(&t, "text", n) {
+            unknown(x, "text", &["replace"], n);
+            field(x, "text", "replace", &mut s.text.replace, |_| true, n);
+        }
+        (s, notices)
+    }
+
+    /// Writes the file whole: to `<path>.tmp`, then renamed over the old one.
+    pub fn save(&self, path: &Path) -> std::io::Result<()> {
+        let text = toml::to_string_pretty(self).map_err(std::io::Error::other)?;
+        let mut tmp = path.as_os_str().to_owned();
+        tmp.push(".tmp");
+        let tmp = PathBuf::from(tmp);
+        std::fs::write(&tmp, text)?;
+        std::fs::rename(&tmp, path)
+    }
+}

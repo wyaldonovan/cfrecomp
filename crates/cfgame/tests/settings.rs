@@ -1,0 +1,116 @@
+//! The settings file: defaults, round trips, and hand-edited or old files
+//! that must never crash the game or be overwritten by loading.
+
+use cfgame::settings::*;
+use std::path::PathBuf;
+
+fn temp(name: &str, text: Option<&str>) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("cfgame-settings-{}-{name}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let p = dir.join("cfgame.toml");
+    let _ = std::fs::remove_file(&p);
+    if let Some(t) = text {
+        std::fs::write(&p, t).unwrap();
+    }
+    p
+}
+
+#[test]
+fn defaults_when_missing() {
+    let (s, notices) = Settings::load(&temp("missing", None));
+    assert_eq!(s, Settings::default());
+    assert!(notices.is_empty(), "{notices:?}");
+    assert_eq!(s.video.scale, Scale::Fixed(2));
+    assert_eq!(s.video.aspect, Aspect::Bars);
+    assert_eq!(s.video.filter, Filter::Game);
+    assert!(s.video.vsync);
+    assert_eq!(s.video.window, WindowMode::Windowed);
+    assert_eq!(s.audio.volume, 80);
+    assert!(s.text.replace);
+    assert_eq!(s.rom, None);
+}
+
+#[test]
+fn round_trip() {
+    let p = temp("round", None);
+    let mut s = Settings::default();
+    s.rom = Some(PathBuf::from(r"E:\roms\Clay Fighter.z64"));
+    s.video.scale = Scale::MatchWindow;
+    s.video.aspect = Aspect::Stretch;
+    s.video.filter = Filter::Sharp;
+    s.video.vsync = false;
+    s.video.window = WindowMode::Borderless;
+    s.audio.volume = 35;
+    s.text.replace = false;
+    s.save(&p).unwrap();
+    let (back, notices) = Settings::load(&p);
+    assert!(notices.is_empty(), "{notices:?}");
+    assert_eq!(back, s);
+    assert!(!p.with_extension("toml.tmp").exists(), "the temporary file is renamed into place");
+}
+
+#[test]
+fn bad_scale_falls_back_with_notice() {
+    let p = temp("badscale", Some("[video]\nscale = { Fixed = 99 }\nvsync = false\n"));
+    let (s, notices) = Settings::load(&p);
+    assert_eq!(s.video.scale, Scale::Fixed(2));
+    assert!(!s.video.vsync, "the good value next to it is kept");
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert!(notices[0].contains("video.scale"), "{notices:?}");
+}
+
+#[test]
+fn wrong_types_fall_back_per_field() {
+    let p = temp("types", Some("rom = 5\n[audio]\nvolume = 300\n[video]\nfilter = \"Blurry\"\nwindow = \"Fullscreen\"\n"));
+    let (s, notices) = Settings::load(&p);
+    assert_eq!(s.rom, None);
+    assert_eq!(s.audio.volume, 80);
+    assert_eq!(s.video.filter, Filter::Game);
+    assert_eq!(s.video.window, WindowMode::Fullscreen);
+    for key in ["rom", "audio.volume", "video.filter"] {
+        assert!(notices.iter().any(|n| n.contains(key)), "no notice for {key}: {notices:?}");
+    }
+    assert_eq!(notices.len(), 3, "{notices:?}");
+}
+
+#[test]
+fn not_toml_gives_defaults_and_one_notice() {
+    let p = temp("nottoml", Some("this is { not toml at all\n\x00\x01"));
+    let (s, notices) = Settings::load(&p);
+    assert_eq!(s, Settings::default());
+    assert_eq!(notices.len(), 1, "{notices:?}");
+}
+
+#[test]
+fn unknown_key_is_ignored_with_notice() {
+    let p = temp("unknown", Some("colour = \"red\"\n[video]\nscale = { Fixed = 4 }\nbloom = true\n[network]\nport = 1\n"));
+    let (s, notices) = Settings::load(&p);
+    assert_eq!(s.video.scale, Scale::Fixed(4));
+    for key in ["colour", "video.bloom", "network"] {
+        assert!(notices.iter().any(|n| n.contains(key)), "no notice for {key}: {notices:?}");
+    }
+}
+
+#[test]
+fn a_section_that_is_not_a_table_falls_back() {
+    let p = temp("section", Some("video = 3\n[audio]\nvolume = 10\n"));
+    let (s, notices) = Settings::load(&p);
+    assert_eq!(s.video, Video::default());
+    assert_eq!(s.audio.volume, 10);
+    assert!(notices.iter().any(|n| n.contains("video")), "{notices:?}");
+}
+
+#[test]
+fn load_never_writes() {
+    let text = "[video]\nscale = { Fixed = 99 }\nmystery = 1\n";
+    let p = temp("nowrite", Some(text));
+    let _ = Settings::load(&p);
+    assert_eq!(std::fs::read_to_string(&p).unwrap(), text);
+}
+
+#[test]
+fn settings_live_beside_the_executable() {
+    let p = settings_path();
+    assert_eq!(p.file_name().unwrap(), "cfgame.toml");
+    assert_eq!(p.parent(), std::env::current_exe().unwrap().parent());
+}
