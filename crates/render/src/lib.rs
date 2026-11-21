@@ -541,6 +541,9 @@ impl Renderer {
                     x1 += 1.0;
                     y1 += 1.0;
                 }
+                if x1 <= *x0 as f32 || y1 <= *y0 as f32 {
+                    return; // upside down or empty: the RDP draws nothing
+                }
                 if m.cycle == CYCLE_FILL {
                     solid = Some(fill_color(*color, t.size));
                 }

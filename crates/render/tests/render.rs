@@ -168,3 +168,16 @@ fn unknown_origin_shows_the_framebuffer_in_ram() {
     let img = render_offscreen(&[], &vi(0x30_0000), &fb, 1);
     assert_eq!(px(&img, 100, 100), [0, 0, 255, 255]);
 }
+
+/// A fill whose bottom row is above its top row covers nothing: the attract
+/// mode's blind wipe starts with fills like rows 10 to 8.
+#[test]
+fn an_upside_down_fill_draws_nothing() {
+    let l = list(vec![cimg(0x10_0000), fill(0xF801_F801, 0, 10, 319, 8), fill(0xF801_F801, 20, 50, 10, 60)]);
+    let img = render_offscreen(&[l], &vi(0x10_0000), &[], 1);
+    for y in 0..240 {
+        for x in [0, 15, 160, 319] {
+            assert_eq!(px(&img, x, y), [0, 0, 0, 255], "pixel {x},{y}");
+        }
+    }
+}
