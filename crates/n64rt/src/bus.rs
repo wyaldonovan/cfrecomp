@@ -430,7 +430,9 @@ impl N64Bus {
         match pa & 0x1F {
             0x00 => self.si.dram_addr = v & 0x00FF_FFF8,
             0x04 => {
-                // PIF RAM -> RDRAM
+                // PIF RAM -> RDRAM. The PIF answers the commands again first:
+                // games write their block once and then only read it back.
+                self.pif.run();
                 let d = self.si.dram_addr as usize;
                 self.note_write(d, 64);
                 for (i, &b) in self.pif.ram.iter().enumerate() {

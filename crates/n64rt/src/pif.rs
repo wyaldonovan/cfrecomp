@@ -56,6 +56,8 @@ impl Pif {
     }
 
     fn answer(&mut self, channel: usize, cmd_at: usize, tx: usize, rx_at: usize, resp_at: usize, rx: usize) {
+        // Each run reports afresh: a controller plugged back in answers again.
+        self.ram[rx_at] &= 0x3F;
         if channel >= 4 || !self.present[channel] || tx == 0 {
             self.ram[rx_at] |= 0x80; // no device
             return;

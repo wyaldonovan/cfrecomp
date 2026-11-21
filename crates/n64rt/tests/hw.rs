@@ -280,3 +280,33 @@ fn a_late_handled_event_schedules_its_successor_from_its_due_time() {
     b.run_events();
     assert_eq!(b.next_event(), Some(first + d));
 }
+
+/// The game writes its command block once and then only reads it back:
+/// every read must answer with the pads as they are now.
+#[test]
+fn a_command_block_written_once_is_answered_on_every_read() {
+    let mut b = bus();
+    b.pif.pads[0] = PadState { buttons: 0x8000, x: 0, y: 0 };
+    let out = joybus(&mut b, &[0x01, 0x04, 0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFE]);
+    assert_eq!(&out[3..5], &[0x80, 0x00], "A held");
+    b.pif.pads[0] = PadState { buttons: 0x1000, x: 0, y: 0 };
+    b.write32(SI_DRAM_ADDR, 0x3000);
+    b.write32(SI_PIF_ADDR_RD64B, 0x1FC0_07C0);
+    assert_eq!(&b.rdram[0x3003..0x3005], &[0x10, 0x00], "Start held, read again without a write");
+}
+
+/// A controller unplugged and plugged back in answers again on the next
+/// read, without the game rewriting its block.
+#[test]
+fn a_controller_plugged_back_in_answers_again() {
+    let mut b = bus();
+    b.pif.pads[0] = PadState { buttons: 0x8000, x: 0, y: 0 };
+    b.pif.present[0] = false;
+    let out = joybus(&mut b, &[0x01, 0x04, 0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFE]);
+    assert_ne!(out[1] & 0x80, 0, "unplugged: no device");
+    b.pif.present[0] = true;
+    b.write32(SI_DRAM_ADDR, 0x3000);
+    b.write32(SI_PIF_ADDR_RD64B, 0x1FC0_07C0);
+    assert_eq!(b.rdram[0x3001] & 0xC0, 0, "plugged in: answered");
+    assert_eq!(&b.rdram[0x3003..0x3005], &[0x80, 0x00]);
+}

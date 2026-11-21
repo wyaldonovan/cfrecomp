@@ -132,3 +132,22 @@ fn state_hash_covers_cpu_and_devices() {
         assert_ne!(a.state_hash(), b.state_hash(), "{name} is not in the hash");
     }
 }
+
+#[test]
+#[ignore]
+fn a_start_press_reaches_the_game() {
+    let mut a = machine();
+    let mut b = machine();
+    let start = [PadState { buttons: 0x1000, x: 0, y: 0 }, NO_PADS[1], NO_PADS[2], NO_PADS[3]];
+    let mut seen = false;
+    for f in 0..1100u64 {
+        a.run_frame(NO_PADS);
+        b.run_frame(if (1000..=1003).contains(&f) { start } else { NO_PADS });
+        if (1000..=1004).contains(&f) {
+            let d = b.bus.si.dram_addr as usize;
+            seen |= b.bus.rdram[d..d + 64].windows(2).any(|w| w == [0x10, 0x00]);
+        }
+    }
+    assert!(seen, "the game's controller buffer never held Start");
+    assert_ne!(a.state_hash(), b.state_hash(), "pressing Start changed nothing");
+}
