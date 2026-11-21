@@ -2,17 +2,16 @@
 //! and frame pacing at 60 Hz against the real clock.
 
 use crate::audio::AudioOut;
-use crate::input::{pads_from, present_from, GamepadState, Key, KeyState};
+use crate::controls::{pads, GamepadState, KeySet, MENU_KEY};
 use crate::settings::{Aspect, Settings, Video, WindowMode};
 use n64rt::{Executor, Machine};
-use n64types::buttons;
 use render::Renderer;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use winit::application::ApplicationHandler;
 use winit::event::{ElementState, KeyEvent, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
-use winit::keyboard::{KeyCode, PhysicalKey};
+use winit::keyboard::PhysicalKey;
 use winit::window::{Fullscreen, Window, WindowId};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,64 +47,22 @@ pub fn choose_present_mode(vsync: bool, modes: &[wgpu::PresentMode]) -> wgpu::Pr
     [Immediate, Mailbox].into_iter().find(|m| modes.contains(m)).unwrap_or(Fifo)
 }
 
-fn key_for(code: KeyCode) -> Option<Key> {
-    Some(match code {
-        KeyCode::ArrowUp | KeyCode::KeyW => Key::Up,
-        KeyCode::ArrowDown | KeyCode::KeyS => Key::Down,
-        KeyCode::ArrowLeft | KeyCode::KeyA => Key::Left,
-        KeyCode::ArrowRight | KeyCode::KeyD => Key::Right,
-        KeyCode::KeyK => Key::A,
-        KeyCode::KeyJ => Key::B,
-        KeyCode::Space => Key::Z,
-        KeyCode::Enter => Key::Start,
-        KeyCode::KeyQ => Key::L,
-        KeyCode::KeyE => Key::R,
-        KeyCode::KeyI => Key::CUp,
-        KeyCode::KeyL => Key::CDown,
-        KeyCode::KeyU => Key::CLeft,
-        KeyCode::KeyO => Key::CRight,
-        _ => return None,
-    })
-}
+/// Every gilrs button, so a binding can name any of them.
+const PAD_BUTTONS: [gilrs::Button; 19] = {
+    use gilrs::Button::*;
+    [
+        South, East, North, West, C, Z, LeftTrigger, LeftTrigger2, RightTrigger, RightTrigger2, Select, Start, Mode, LeftThumb,
+        RightThumb, DPadUp, DPadDown, DPadLeft, DPadRight,
+    ]
+};
 
 fn gamepad_state(g: &gilrs::Gamepad) -> GamepadState {
-    use gilrs::{Axis, Button};
-    let mut b = 0u16;
-    let map = [
-        (Button::South, buttons::A),
-        (Button::West, buttons::B),
-        (Button::North, buttons::C_LEFT),
-        (Button::East, buttons::C_DOWN),
-        (Button::LeftTrigger2, buttons::Z),
-        (Button::RightTrigger2, buttons::Z),
-        (Button::LeftTrigger, buttons::L),
-        (Button::RightTrigger, buttons::R),
-        (Button::Start, buttons::START),
-        (Button::DPadUp, buttons::D_UP),
-        (Button::DPadDown, buttons::D_DOWN),
-        (Button::DPadLeft, buttons::D_LEFT),
-        (Button::DPadRight, buttons::D_RIGHT),
-    ];
-    for (button, bit) in map {
-        if g.is_pressed(button) {
-            b |= bit;
-        }
+    use gilrs::Axis;
+    GamepadState {
+        pressed: PAD_BUTTONS.iter().filter(|b| g.is_pressed(**b)).map(|b| format!("{b:?}")).collect(),
+        left: (g.value(Axis::LeftStickX), g.value(Axis::LeftStickY)),
+        right: (g.value(Axis::RightStickX), g.value(Axis::RightStickY)),
     }
-    let (rx, ry) = (g.value(Axis::RightStickX), g.value(Axis::RightStickY));
-    if rx > 0.5 {
-        b |= buttons::C_RIGHT;
-    }
-    if rx < -0.5 {
-        b |= buttons::C_LEFT;
-    }
-    if ry > 0.5 {
-        b |= buttons::C_UP;
-    }
-    if ry < -0.5 {
-        b |= buttons::C_DOWN;
-    }
-    let axis = |v: f32| (v.clamp(-1.0, 1.0) * 80.0) as i8;
-    GamepadState { buttons: b, x: axis(g.value(Axis::LeftStickX)), y: axis(g.value(Axis::LeftStickY)) }
 }
 
 struct Gpu {
@@ -124,7 +81,7 @@ struct App {
     scale_override: Option<u32>,
     window: Option<Arc<Window>>,
     gpu: Option<Gpu>,
-    keys: KeyState,
+    keys: KeySet,
     gilrs: Option<gilrs::Gilrs>,
     audio: AudioOut,
     next_frame: Instant,
@@ -212,18 +169,20 @@ impl App {
         }
     }
 
-    fn gamepads(&mut self) -> Vec<GamepadState> {
+    /// The connected gamepads by gilrs id.
+    fn gamepads(&mut self) -> Vec<(usize, GamepadState)> {
         let Some(g) = self.gilrs.as_mut() else { return Vec::new() };
         while g.next_event().is_some() {}
-        let mut list: Vec<_> = g.gamepads().filter(|(_, p)| p.is_connected()).collect();
-        list.sort_by_key(|(id, _)| usize::from(*id));
-        list.iter().map(|(_, p)| gamepad_state(p)).collect()
+        let mut list: Vec<_> = g.gamepads().filter(|(_, p)| p.is_connected()).map(|(id, p)| (usize::from(id), gamepad_state(&p))).collect();
+        list.sort_by_key(|(id, _)| *id);
+        list
     }
 
     fn frame(&mut self) {
-        let pads = self.gamepads();
-        self.machine.bus.pif.present = present_from(&pads);
-        let out = self.machine.run_frame_with(pads_from(&self.keys, &pads), self.exec.as_mut());
+        let gamepads = self.gamepads();
+        let (pads, present) = pads(&self.settings.controls, &self.keys, &gamepads);
+        self.machine.bus.pif.present = present;
+        let out = self.machine.run_frame_with(pads, self.exec.as_mut());
         self.audio.push(&out.samples, out.sample_rate);
         let Some(gpu) = self.gpu.as_mut() else { return };
         let (w, h) = (gpu.config.width, gpu.config.height);
@@ -291,16 +250,19 @@ impl ApplicationHandler for App {
                 }
             }
             WindowEvent::KeyboardInput { event: KeyEvent { physical_key: PhysicalKey::Code(code), state, repeat: false, .. }, .. } => {
-                if code == KeyCode::Escape && state == ElementState::Pressed {
-                    el.exit();
-                } else if let Some(k) = key_for(code) {
+                let name = format!("{code:?}");
+                if name == MENU_KEY {
+                    if state == ElementState::Pressed {
+                        el.exit();
+                    }
+                } else {
                     match state {
-                        ElementState::Pressed => self.keys.press(k),
-                        ElementState::Released => self.keys.release(k),
+                        ElementState::Pressed => self.keys.press(&name),
+                        ElementState::Released => self.keys.release(&name),
                     }
                 }
             }
-            WindowEvent::Focused(false) => self.keys = KeyState::default(),
+            WindowEvent::Focused(false) => self.keys.clear(),
             WindowEvent::RedrawRequested => {
                 let now = Instant::now();
                 if now >= self.next_frame {
@@ -333,7 +295,7 @@ pub fn run(machine: Machine, exec: Box<dyn Executor>, opts: Options) -> Result<(
         scale_override: opts.scale_override,
         window: None,
         gpu: None,
-        keys: KeyState::default(),
+        keys: KeySet::default(),
         gilrs: gilrs::Gilrs::new().ok(),
         audio: AudioOut::new(),
         next_frame: Instant::now(),

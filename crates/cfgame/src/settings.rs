@@ -81,10 +81,8 @@ impl Default for Audio {
     }
 }
 
-/// Bindings for both players (filled in by the controls module).
-#[derive(Clone, Debug, PartialEq, Default, Serialize, Deserialize)]
-#[serde(default)]
-pub struct Controls {}
+pub use crate::controls::Controls;
+use crate::controls::{Input, PlayerControls, MENU_KEY};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -177,9 +175,15 @@ impl Settings {
             field(a, "audio", "volume", &mut s.audio.volume, |v| *v <= 100, n);
         }
         if let Some(c) = section(&t, "controls", n) {
-            match Value::Table(c.clone()).try_into::<Controls>() {
-                Ok(x) => s.controls = x,
-                Err(_) => n.push("controls could not be read; using the default controls".into()),
+            unknown(c, "controls", &["players", "deadzone"], n);
+            field::<[PlayerControls; 2]>(c, "controls", "players", &mut s.controls.players, |_| true, n);
+            field(c, "controls", "deadzone", &mut s.controls.deadzone, |d| *d <= 90, n);
+            for (p, pc) in s.controls.players.iter_mut().enumerate() {
+                let before = pc.bindings.len();
+                pc.bindings.retain(|(_, i)| *i != Input::Key(MENU_KEY.into()));
+                if pc.bindings.len() != before {
+                    n.push(format!("player {} had Esc bound; Esc always opens the menu, so it was dropped", p + 1));
+                }
             }
         }
         if let Some(x) = section(&t, "text", n) {

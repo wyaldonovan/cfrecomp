@@ -114,3 +114,40 @@ fn settings_live_beside_the_executable() {
     assert_eq!(p.file_name().unwrap(), "cfgame.toml");
     assert_eq!(p.parent(), std::env::current_exe().unwrap().parent());
 }
+
+#[test]
+fn controls_round_trip_and_bad_ones_fall_back() {
+    use cfgame::controls::{Control, Input};
+    let p = temp("controls", None);
+    let mut s = Settings::default();
+    s.controls.bind(0, Control::A, Input::Key("KeyM".into()));
+    s.controls.deadzone = 35;
+    s.save(&p).unwrap();
+    let (back, notices) = Settings::load(&p);
+    assert!(notices.is_empty(), "{notices:?}");
+    assert_eq!(back.controls, s.controls);
+
+    let p = temp("badcontrols", Some("[controls]
+deadzone = 250
+players = 7
+"));
+    let (s, notices) = Settings::load(&p);
+    assert_eq!(s.controls, cfgame::controls::Controls::default());
+    assert!(notices.iter().any(|n| n.contains("controls.deadzone")), "{notices:?}");
+    assert!(notices.iter().any(|n| n.contains("controls.players")), "{notices:?}");
+}
+
+#[test]
+fn escape_in_the_file_is_dropped_with_notice() {
+    let text = "[controls]
+[[controls.players]]
+keyboard = true
+bindings = [[\"Start\", { Key = \"Escape\" }], [\"A\", { Key = \"KeyK\" }]]
+[[controls.players]]
+keyboard = false
+";
+    let (s, notices) = Settings::load(&temp("esc", Some(text)));
+    let b = &s.controls.players[0].bindings;
+    assert_eq!(b.len(), 1, "{b:?}");
+    assert!(notices.iter().any(|n| n.contains("Esc")), "{notices:?}");
+}
