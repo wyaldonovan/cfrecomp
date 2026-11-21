@@ -12,3 +12,6 @@ rsp_gfx = { path = "../rsp_gfx" }
 wgpu = "25"
 pollster = "0.4"
 bytemuck = { version = "1", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"
+fontdue = "0.9"

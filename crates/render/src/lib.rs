@@ -8,6 +8,8 @@
 
 mod combiner;
 
+pub mod text;
+
 use bytemuck::{Pod, Zeroable};
 use combiner::*;
 use n64types::ViSnapshot;
@@ -129,6 +131,8 @@ pub struct Renderer {
     frame_no: u64,
     filter: Filter,
     stretch: bool,
+    text: text::TextRenderer,
+    text_on: bool,
 }
 
 fn sampler_flags(t: &TextureRef, linear: bool) -> u8 {
@@ -260,6 +264,8 @@ impl Renderer {
             frame_no: 0,
             filter: Filter::Game,
             stretch: false,
+            text: text::TextRenderer::new(text::default_table()),
+            text_on: false,
         };
         r.white = Some(r.upload_bind(&[255, 255, 255, 255], 1, 1, 0));
         r
@@ -272,6 +278,21 @@ impl Renderer {
     /// Overrides the game's texture filtering.
     pub fn set_filter(&mut self, f: Filter) {
         self.filter = f;
+    }
+
+    /// Redraws the game's letters from a vector font (see `text`).
+    pub fn set_text_replacement(&mut self, on: bool) {
+        self.text_on = on;
+    }
+
+    /// Uses another glyph table than the shipped one.
+    pub fn set_glyph_table(&mut self, table: text::GlyphTable) {
+        self.text = text::TextRenderer::new(table);
+    }
+
+    /// What text replacement has done since the last `take_text_stats`.
+    pub fn take_text_stats(&mut self) -> text::TextStats {
+        std::mem::take(&mut self.text.stats)
     }
 
     /// Fills the whole output instead of a centred 4:3 picture.
@@ -529,6 +550,14 @@ impl Renderer {
                     continue;
                 }
                 let Some(ti) = cur else { continue };
+                if self.text_on {
+                    if let Some(letters) = self.text.replace(c, self.scale) {
+                        for l in &letters {
+                            self.build(l, ti, &mut verts, &mut params, &mut ops);
+                        }
+                        continue;
+                    }
+                }
                 self.build(c, ti, &mut verts, &mut params, &mut ops);
             }
         }

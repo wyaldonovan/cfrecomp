@@ -137,3 +137,36 @@ fn long_attract_stays_flat() {
     assert!(grew < 32 << 20, "resident memory grew {} MB", grew >> 20);
     assert!(last <= first * 1.10, "slower at the end: {last:.2} s against {first:.2} s");
 }
+
+/// Plays a script rendering every frame with sharp text; returns what text
+/// replacement did.
+fn text_stats(name: &str) -> render::text::TextStats {
+    let s = script(name);
+    let mut m = machine();
+    m.bus.pif.present = s.ports();
+    let mut jit = cfjit::Jit::chained();
+    jit.precompile(&mut m.bus, m.entry);
+    let mut gpu = render::Headless::new(1).expect("a GPU");
+    gpu.renderer.set_text_replacement(true);
+    for f in 0..s.length() {
+        let out = m.run_frame_with(s.pads(f), &mut jit);
+        gpu.frame(&out.draws, &out.vi, &out.fb);
+    }
+    gpu.renderer.take_text_stats()
+}
+
+#[test]
+#[ignore]
+fn game_text_is_replaced() {
+    let all: Vec<(&str, render::text::TextStats)> = std::thread::scope(|sc| {
+        let runs: Vec<_> = SCRIPTS.iter().map(|n| (*n, sc.spawn(move || text_stats(n)))).collect();
+        runs.into_iter().map(|(n, r)| (n, r.join().unwrap())).collect()
+    });
+    for (name, stats) in &all {
+        println!("{name}: {} letters redrawn", stats.replaced);
+        let unknown: Vec<String> = stats.unknown.iter().map(|k| format!("{k:016X}")).collect();
+        assert!(unknown.is_empty(), "{name}: small textures neither letters nor listed as not text: {unknown:?}");
+    }
+    let options = &all.iter().find(|(n, _)| *n == "options").unwrap().1;
+    assert!(options.replaced >= 20, "{} letters redrawn on the options pages", options.replaced);
+}

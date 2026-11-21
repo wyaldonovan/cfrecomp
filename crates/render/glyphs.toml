@@ -1,0 +1,718 @@
+# The game's letters: each glyph texture's content hash (TextureRef.key)
+# and texel box, and the character it shows. Authored by looking at what
+# `cfgame --dump-glyphs` writes; there is no game data here, only hashes
+# and characters. font = "script" is the italic story font; the default is
+# the menu font. not_text lists small textures drawn as rectangles that are
+# pictures, not letters.
+
+# Button icons on the button config page, and the clay-dripped display
+# lettering (timer digits, FIGHT!, YOU WIN!), which is painted art.
+not_text = [
+    "0CA7171E2346AF85",
+    "6B4BB39DA349D6DC",
+    "14DD950D5AE2780C",
+    "280505E8623C427E",
+    "3CD551EF00263560",
+    "7D0384ADB2EEE1B8",
+    "96C0A2609DE8726C",
+    "F06A04B2CA1B2275",
+    "E90F0B8573E95C7B",
+    "4911ADD3E3350BFC",
+    "80783C322F6CC776",
+    "D62D095F236B613D",
+    "9F3C810F79D0D960",
+    "003CF024BCDF3F76",
+    "E81E9A13096B2FB4",
+    "33828BADB50C09D3",
+    "4447640B62BC07D2",
+    "95A8A0E0E0182D2E",
+    "350C07B4ADB41297",
+    "E223D85066D1D40E",
+    "DF04CCE331345571",
+    "0B07FC6AD04C4BC6",
+    "B05071F76103FEDE",
+    "F30ECBA9F4FDA177",
+    "75D26773216D37FF",
+    "F6568231DDE85A26",
+    "349F15633ABF08F9",
+    "1E040078B356019D",
+    "AC24574CFC25D31A",
+    "EF7DCF3676029605",
+    "B5CAA934A24840FC",
+    "D1A1D7580B1810BA",
+    "E25A58F064DAD5A3",
+    "CD8A8128905196EE",
+    "198032DEB8544D4D",
+    "39FF7B0696C85730",
+    "494A0E5FBDB24843",
+    "1B757F3437E8C9ED",
+    "6721172722623BA0",
+    "69756506A0628488",
+    "7EE0451142D7369C",
+    "28C9FC222B028E00",
+    "81303CDB742CBB30",
+    "CBAEA3F987F41CED",
+    "210BC82D951995BA",
+    "C2A08683E1AFA4AD",
+    "FF70547793A497B3",
+    "0642C896D0C5E2A0",
+    "2FE7C7E575CED1F6",
+    "ACDC9B11BFF8F1D2",
+]
+
+[[glyph]]
+texture = "898157ABDCEBD86A"
+w = 4
+h = 3
+char = "-"
+font = "script"
+
+[[glyph]]
+texture = "AEB0057B22B1F2FA"
+w = 4
+h = 3
+char = "-"
+font = "script"
+
+[[glyph]]
+texture = "3C4DCD5D4C20DBA0"
+w = 6
+h = 5
+char = ","
+font = "script"
+
+[[glyph]]
+texture = "7A4A3DDC32086A53"
+w = 6
+h = 5
+char = ","
+font = "script"
+
+[[glyph]]
+texture = "AD20CB11C3D2D5F4"
+w = 5
+h = 11
+char = "!"
+font = "script"
+
+[[glyph]]
+texture = "4E88501067DD5B73"
+w = 9
+h = 11
+char = "I"
+font = "script"
+
+[[glyph]]
+texture = "7B7C3CA000825211"
+w = 9
+h = 11
+char = "I"
+font = "script"
+
+[[glyph]]
+texture = "883FEF9658455FDB"
+w = 11
+h = 11
+char = "Y"
+font = "script"
+
+[[glyph]]
+texture = "96779FCA9A5C3EA3"
+w = 11
+h = 11
+char = "E"
+font = "script"
+
+[[glyph]]
+texture = "9883A8ADBCDD8F51"
+w = 11
+h = 11
+char = "C"
+font = "script"
+
+[[glyph]]
+texture = "98A681E6C5CF8B79"
+w = 11
+h = 11
+char = "E"
+font = "script"
+
+[[glyph]]
+texture = "D6B53A8CDA1A92D3"
+w = 11
+h = 11
+char = "C"
+font = "script"
+
+[[glyph]]
+texture = "FBA74A084A8CD0B5"
+w = 11
+h = 11
+char = "Y"
+font = "script"
+
+[[glyph]]
+texture = "49E395DC789C02AC"
+w = 12
+h = 11
+char = "O"
+font = "script"
+
+[[glyph]]
+texture = "77C8A7DF081C8B5D"
+w = 12
+h = 11
+char = "A"
+font = "script"
+
+[[glyph]]
+texture = "8A9252815C09DF58"
+w = 12
+h = 11
+char = "U"
+font = "script"
+
+[[glyph]]
+texture = "98805EB9CA358A03"
+w = 12
+h = 11
+char = "A"
+font = "script"
+
+[[glyph]]
+texture = "F016EBC611EB29D5"
+w = 12
+h = 11
+char = "O"
+font = "script"
+
+[[glyph]]
+texture = "201FF04DBEF62BC6"
+w = 9
+h = 12
+char = "S"
+font = "script"
+
+[[glyph]]
+texture = "60F004DDE2664F28"
+w = 9
+h = 12
+char = "L"
+font = "script"
+
+[[glyph]]
+texture = "BCE1C8961AC17B43"
+w = 9
+h = 12
+char = "S"
+font = "script"
+
+[[glyph]]
+texture = "FF39FDFB09F374C8"
+w = 9
+h = 12
+char = "L"
+font = "script"
+
+[[glyph]]
+texture = "03FAF43BCA555614"
+w = 11
+h = 12
+char = "V"
+font = "script"
+
+[[glyph]]
+texture = "0F70B0921A7DBFA1"
+w = 11
+h = 12
+char = "B"
+font = "script"
+
+[[glyph]]
+texture = "248CF56F9C46AE8C"
+w = 11
+h = 12
+char = "N"
+font = "script"
+
+[[glyph]]
+texture = "677BCBB8828065A0"
+w = 11
+h = 12
+char = "T"
+font = "script"
+
+[[glyph]]
+texture = "71615BE30A013D37"
+w = 11
+h = 12
+char = "T"
+font = "script"
+
+[[glyph]]
+texture = "BE131F7F3D9BB654"
+w = 11
+h = 12
+char = "B"
+font = "script"
+
+[[glyph]]
+texture = "E46B527464675BB9"
+w = 11
+h = 12
+char = "N"
+font = "script"
+
+[[glyph]]
+texture = "FAE62D35F3031C5D"
+w = 11
+h = 12
+char = "P"
+font = "script"
+
+[[glyph]]
+texture = "2B3041F19793195C"
+w = 12
+h = 12
+char = "R"
+font = "script"
+
+[[glyph]]
+texture = "5FE69B815253FA7A"
+w = 12
+h = 12
+char = "R"
+font = "script"
+
+[[glyph]]
+texture = "04F9311072F55153"
+w = 13
+h = 12
+char = "D"
+font = "script"
+
+[[glyph]]
+texture = "7B81443D7B510F7A"
+w = 13
+h = 12
+char = "D"
+font = "script"
+
+[[glyph]]
+texture = "A605273795B47601"
+w = 14
+h = 12
+char = "W"
+font = "script"
+
+[[glyph]]
+texture = "8364A01F7B2F3C74"
+w = 4
+h = 13
+char = "I"
+
+[[glyph]]
+texture = "9BD116779FF2407A"
+w = 7
+h = 13
+char = "1"
+
+[[glyph]]
+texture = "0DB7355D682A043D"
+w = 9
+h = 13
+char = "3"
+
+[[glyph]]
+texture = "0DE7641D9EF13760"
+w = 9
+h = 13
+char = "0"
+
+[[glyph]]
+texture = "31A8DA8CA73CD9E8"
+w = 9
+h = 13
+char = "F"
+
+[[glyph]]
+texture = "4685FA8435D3C120"
+w = 9
+h = 13
+char = "5"
+
+[[glyph]]
+texture = "4AF43277D2810364"
+w = 9
+h = 13
+char = "7"
+
+[[glyph]]
+texture = "87C8E1672D7D7E10"
+w = 9
+h = 13
+char = "8"
+
+[[glyph]]
+texture = "88858ADCE5897E3D"
+w = 9
+h = 13
+char = "4"
+
+[[glyph]]
+texture = "8BEA4B975451D458"
+w = 9
+h = 13
+char = "6"
+
+[[glyph]]
+texture = "C3FB1F72BE5ED4F8"
+w = 9
+h = 13
+char = "9"
+
+[[glyph]]
+texture = "D0893D40AD3F2058"
+w = 9
+h = 13
+char = "L"
+
+[[glyph]]
+texture = "D59A9ABD3BDA994C"
+w = 9
+h = 13
+char = "2"
+
+[[glyph]]
+texture = "30A16334CFD9EEAF"
+w = 10
+h = 13
+char = "?"
+
+[[glyph]]
+texture = "3B249D34165A675A"
+w = 10
+h = 13
+char = "X"
+
+[[glyph]]
+texture = "59ED5BA6641ADEEA"
+w = 10
+h = 13
+char = "Y"
+
+[[glyph]]
+texture = "6A95C4233B93040A"
+w = 10
+h = 13
+char = "T"
+
+[[glyph]]
+texture = "6FA47E0142AD45EB"
+w = 10
+h = 13
+char = "S"
+
+[[glyph]]
+texture = "B8304AD23960F771"
+w = 10
+h = 13
+char = "F"
+font = "script"
+
+[[glyph]]
+texture = "F6D4332BA89FA81A"
+w = 10
+h = 13
+char = "E"
+
+[[glyph]]
+texture = "F762E325988A0322"
+w = 10
+h = 13
+char = "P"
+
+[[glyph]]
+texture = "169506A0A7F88E27"
+w = 11
+h = 13
+char = "G"
+font = "script"
+
+[[glyph]]
+texture = "50998BFA4A197D12"
+w = 11
+h = 13
+char = "H"
+
+[[glyph]]
+texture = "660290C9EB600AF2"
+w = 11
+h = 13
+char = "A"
+
+[[glyph]]
+texture = "69A3010397858402"
+w = 11
+h = 13
+char = "C"
+
+[[glyph]]
+texture = "83DC626D052A5223"
+w = 11
+h = 13
+char = "B"
+
+[[glyph]]
+texture = "AB7FB622DA99E08B"
+w = 11
+h = 13
+char = "V"
+
+[[glyph]]
+texture = "ADDDA2E9572D168A"
+w = 11
+h = 13
+char = "D"
+
+[[glyph]]
+texture = "B3315ACA28434D0A"
+w = 11
+h = 13
+char = "U"
+
+[[glyph]]
+texture = "C4D4770BB8AD5703"
+w = 11
+h = 13
+char = "K"
+
+[[glyph]]
+texture = "DF917548FD701DBD"
+w = 11
+h = 13
+char = "Z"
+font = "script"
+
+[[glyph]]
+texture = "E060D0EFD0BCA4CE"
+w = 11
+h = 13
+char = "N"
+
+[[glyph]]
+texture = "1512BEB8522257E5"
+w = 12
+h = 13
+char = "R"
+
+[[glyph]]
+texture = "158EFD4E9FC3DAC1"
+w = 12
+h = 13
+char = "Q"
+font = "script"
+
+[[glyph]]
+texture = "1DBFCEF58E033A94"
+w = 12
+h = 13
+char = "C"
+font = "script"
+
+[[glyph]]
+texture = "752F7668C378D024"
+w = 12
+h = 13
+char = "C"
+font = "script"
+
+[[glyph]]
+texture = "C4A69EC91D8947D1"
+w = 12
+h = 13
+char = "G"
+
+[[glyph]]
+texture = "E416FA07DED2C7CC"
+w = 12
+h = 13
+char = "K"
+font = "script"
+
+[[glyph]]
+texture = "EA620E4A33826B04"
+w = 12
+h = 13
+char = "O"
+
+[[glyph]]
+texture = "2221129D8ED70624"
+w = 13
+h = 13
+char = "M"
+
+[[glyph]]
+texture = "2BA30AF2A2EE466F"
+w = 13
+h = 13
+char = "H"
+font = "script"
+
+[[glyph]]
+texture = "A5FC303422CA7F56"
+w = 13
+h = 13
+char = "M"
+font = "script"
+
+[[glyph]]
+texture = "E51977E45BB5A862"
+w = 13
+h = 13
+char = "H"
+font = "script"
+
+[[glyph]]
+texture = "9619D2EFE9772D34"
+w = 14
+h = 13
+char = "U"
+font = "script"
+
+[[glyph]]
+texture = "E7B3BA33FFF6E153"
+w = 14
+h = 13
+char = "A"
+font = "script"
+
+[[glyph]]
+texture = "68865D22730074C3"
+w = 15
+h = 13
+char = "W"
+
+[[glyph]]
+texture = "660F0F7020E63B37"
+w = 10
+h = 14
+char = "L"
+font = "script"
+
+[[glyph]]
+texture = "D2D588B35FF03227"
+w = 11
+h = 14
+char = "S"
+font = "script"
+
+[[glyph]]
+texture = "DE6352EA50B39897"
+w = 12
+h = 14
+char = "Y"
+font = "script"
+
+[[glyph]]
+texture = "8111D3E10B7FD5A1"
+w = 13
+h = 14
+char = "P"
+font = "script"
+
+[[glyph]]
+texture = "65361220FACCAAD2"
+w = 14
+h = 14
+char = "N"
+font = "script"
+
+[[glyph]]
+texture = "6A04EEB0E9C3C4D7"
+w = 15
+h = 14
+char = "D"
+font = "script"
+
+[[glyph]]
+texture = "F4A7FAE14C2C77B2"
+w = 15
+h = 14
+char = "D"
+font = "script"
+
+[[glyph]]
+texture = "5CB350D1B0697A85"
+w = 16
+h = 14
+char = "W"
+font = "script"
+
+[[glyph]]
+texture = "06CB1EEFBC0B87A5"
+w = 11
+h = 15
+char = "I"
+font = "script"
+
+[[glyph]]
+texture = "B1B0151AB07C1348"
+w = 12
+h = 15
+char = "F"
+font = "script"
+
+[[glyph]]
+texture = "FB9B119538C0653D"
+w = 12
+h = 15
+char = "F"
+font = "script"
+
+[[glyph]]
+texture = "6D469455848787C3"
+w = 13
+h = 15
+char = "G"
+font = "script"
+
+[[glyph]]
+texture = "9906C093C5E104AA"
+w = 14
+h = 15
+char = "K"
+font = "script"
+
+[[glyph]]
+texture = "CE5A04BB1E4FDF0F"
+w = 14
+h = 15
+char = "K"
+font = "script"
+
+[[glyph]]
+texture = "F65C9219C6383832"
+w = 15
+h = 15
+char = "H"
+font = "script"
+
+[[glyph]]
+texture = "2732849E9618172E"
+w = 6
+h = 16
+char = ")"
+
+[[glyph]]
+texture = "6DBB7B5F2BB8B746"
+w = 6
+h = 16
+char = "("
+
+[[glyph]]
+texture = "BE62369DA5BFB1B2"
+w = 15
+h = 17
+char = "J"
+font = "script"

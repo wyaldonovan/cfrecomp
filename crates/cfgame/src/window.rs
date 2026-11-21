@@ -176,6 +176,7 @@ impl App {
         gpu.renderer.set_scale(scale);
         gpu.renderer.set_stretch(v.aspect == Aspect::Stretch);
         gpu.renderer.set_filter(v.filter.into());
+        gpu.renderer.set_text_replacement(self.settings.text.replace);
         let mode = choose_present_mode(v.vsync, &gpu.present_modes);
         if gpu.config.present_mode != mode {
             gpu.config.present_mode = mode;
@@ -206,6 +207,9 @@ impl App {
             self.apply_video(&s.video);
         }
         self.audio.volume = s.audio.volume as f32 / 100.0;
+        if let Some(gpu) = self.gpu.as_mut() {
+            gpu.renderer.set_text_replacement(s.text.replace);
+        }
         self.settings = s;
         if let Err(e) = self.settings.save(&self.settings_path) {
             self.menu.say(format!("could not save {}: {e}", self.settings_path.display()));

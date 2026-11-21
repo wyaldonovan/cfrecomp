@@ -5,7 +5,12 @@
 //!
 //! Scripted: `cfgame --rom <path> --headless --script <file> [--shots <dir>]`
 //! plays an input script (see `script.rs`) for its length and writes
-//! `<dir>/<checkpoint name>.png` at each of its checkpoints.
+//! `<dir>/<checkpoint name>.png` at each of its checkpoints. `--dump-glyphs
+//! <dir>` writes every texture drawn as a screen-aligned rectangle at the
+//! checkpoints, with `index.txt`, for authoring `render/glyphs.toml`; the
+//! textures are the game's, so the directory belongs in `build/`.
+//! `--sharp-text` redraws the game's letters from the vector fonts in
+//! screenshots (the window follows the Text setting instead).
 //!
 //! Engines: the recompiler by default; `--interpret` runs the reference
 //! interpreter, `--verify` checks every recompiled block against it.
@@ -31,6 +36,8 @@ struct Args {
     engine: Engine,
     script: Option<Script>,
     shots: Option<String>,
+    dump_glyphs: Option<String>,
+    sharp_text: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,6 +60,8 @@ fn parse_args() -> Result<Args, String> {
         engine: Engine::Recompiled,
         script: None,
         shots: None,
+        dump_glyphs: None,
+        sharp_text: false,
     };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
@@ -72,6 +81,8 @@ fn parse_args() -> Result<Args, String> {
                 a.script = Some(Script::parse(&text).map_err(|e| format!("{path}: {e}"))?);
             }
             "--shots" => a.shots = Some(val()?),
+            "--dump-glyphs" => a.dump_glyphs = Some(val()?),
+            "--sharp-text" => a.sharp_text = true,
             "--scale" => {
                 let k: u32 = val()?.parse().map_err(|e| format!("--scale: {e}"))?;
                 if !(1..=render::MAX_SCALE).contains(&k) {
@@ -179,7 +190,10 @@ fn main() -> ExitCode {
     }
     let mut gpu = if args.shot.is_some() || args.shots.is_some() {
         match render::Headless::new(args.scale.unwrap_or(2)) {
-            Ok(h) => Some(h),
+            Ok(mut h) => {
+                h.renderer.set_text_replacement(args.sharp_text);
+                Some(h)
+            }
             Err(e) => {
                 eprintln!("cfgame: screenshots need a GPU: {e}");
                 return ExitCode::from(1);
@@ -198,6 +212,7 @@ fn main() -> ExitCode {
             None => base,
         }
     };
+    let mut glyphs = GlyphDump::default();
     let started = std::time::Instant::now();
     let mut origins = HashSet::new();
     let mut origin_changes = 0u64;
@@ -217,6 +232,11 @@ fn main() -> ExitCode {
                     rsp_gfx::DrawCmd::FillRect { .. } => fills += 1,
                     rsp_gfx::DrawCmd::SetColorImage { .. } => cimgs += 1,
                 }
+            }
+        }
+        if let (Some(_), Some(s)) = (&args.dump_glyphs, &args.script) {
+            for (_, name) in s.checkpoints().iter().filter(|c| c.0 == f + 1) {
+                glyphs.add(&out.draws, name);
             }
         }
         if out.vi.origin != last_origin {
@@ -289,6 +309,52 @@ fn main() -> ExitCode {
             eprintln!("cfgame: could not write {path}: {e}");
         }
     }
+    if let Some(dir) = &args.dump_glyphs {
+        match glyphs.write(dir) {
+            Ok(n) => println!("glyphs         {n} textures written to {dir}"),
+            Err(e) => eprintln!("cfgame: could not write glyphs to {dir}: {e}"),
+        }
+    }
     println!("pc             {:08X}", m.cpu.pc() as u32);
     ExitCode::SUCCESS
+}
+
+/// Textures drawn as screen-aligned rectangles, for authoring the glyph table.
+#[derive(Default)]
+struct GlyphDump {
+    seen: std::collections::BTreeMap<u64, (rsp_gfx::TextureRef, u64, Vec<String>, std::collections::BTreeSet<String>)>,
+}
+
+impl GlyphDump {
+    fn add(&mut self, lists: &[rsp_gfx::DrawList], checkpoint: &str) {
+        for c in lists.iter().flat_map(|l| &l.cmds) {
+            let (rsp_gfx::DrawCmd::Tris { state, .. } | rsp_gfx::DrawCmd::TexRect { state, .. }) = c else { continue };
+            let Some(tex) = &state.tex else { continue };
+            let boxes = render::text::glyph_boxes(c);
+            if boxes.is_empty() {
+                continue;
+            }
+            let e = self.seen.entry(tex.key).or_insert_with(|| (tex.clone(), 0, Vec::new(), Default::default()));
+            e.1 += boxes.len() as u64;
+            for b in boxes {
+                e.3.insert(format!("{checkpoint}@y{}", b.screen[1] as i32));
+                if e.2.len() < 6 {
+                    let [x0, y0, x1, y1] = b.screen;
+                    e.2.push(format!("{checkpoint}:{x0},{y0}-{x1},{y1}@{},{}", b.s, b.t));
+                }
+            }
+        }
+    }
+
+    fn write(&self, dir: &str) -> std::io::Result<usize> {
+        std::fs::create_dir_all(dir)?;
+        let mut index = String::new();
+        for (key, (tex, n, boxes, places)) in &self.seen {
+            png::write(&format!("{dir}/{key:016X}.png"), tex.width, tex.height, &tex.rgba)?;
+            let places: Vec<&str> = places.iter().map(String::as_str).collect();
+            index.push_str(&format!("{key:016X} {}x{} {n} {} at {}\n", tex.width, tex.height, boxes.join(" "), places.join(",")));
+        }
+        std::fs::write(format!("{dir}/index.txt"), index)?;
+        Ok(self.seen.len())
+    }
 }
