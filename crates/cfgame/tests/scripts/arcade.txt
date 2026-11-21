@@ -1,0 +1,14 @@
+# Arcade: Game Start, Kung Pow against Dr. Kiln's first fight with player 1
+# idle, so the computer wins; the continue countdown runs out; game over.
+1000-1003 p1 START
+1200-1203 p1 START
+1400-1403 p1 DD
+1500-1503 p1 START
+checkpoint 1300 select
+checkpoint 1700 arena_intro
+checkpoint 2400 fight
+checkpoint 3600 mid_fight
+checkpoint 5100 late_fight
+checkpoint 5800 continue_quiet
+checkpoint 6300 game_over
+end 6400

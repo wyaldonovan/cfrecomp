@@ -3,5 +3,6 @@
 pub mod audio;
 pub mod input;
 pub mod png;
+pub mod script;
 pub mod wav;
 pub mod window;

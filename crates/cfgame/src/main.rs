@@ -3,9 +3,14 @@
 //! Headless: `cfgame --rom <path> --headless --frames <n> [--shot <png>]
 //! [--shot-every <k>] [--wav <path>] [--press <from>-<to>:<hexbits>]...`
 //!
+//! Scripted: `cfgame --rom <path> --headless --script <file> [--shots <dir>]`
+//! plays an input script (see `script.rs`) for its length and writes
+//! `<dir>/<checkpoint name>.png` at each of its checkpoints.
+//!
 //! Engines: the recompiler by default; `--interpret` runs the reference
 //! interpreter, `--verify` checks every recompiled block against it.
 
+use cfgame::script::Script;
 use cfgame::{png, wav, window};
 use n64rom::Rom;
 use n64rt::{Executor, Interp, Machine, PadState};
@@ -23,6 +28,8 @@ struct Args {
     presses: Vec<(u64, u64, u16)>,
     scale: u32,
     engine: Engine,
+    script: Option<Script>,
+    shots: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,6 +50,8 @@ fn parse_args() -> Result<Args, String> {
         presses: Vec::new(),
         scale: 2,
         engine: Engine::Recompiled,
+        script: None,
+        shots: None,
     };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
@@ -56,6 +65,12 @@ fn parse_args() -> Result<Args, String> {
             "--shot" => a.shot = Some(val()?),
             "--shot-every" => a.shot_every = Some(val()?.parse().map_err(|e| format!("--shot-every: {e}"))?),
             "--wav" => a.wav = Some(val()?),
+            "--script" => {
+                let path = val()?;
+                let text = std::fs::read_to_string(&path).map_err(|e| format!("--script {path}: {e}"))?;
+                a.script = Some(Script::parse(&text).map_err(|e| format!("{path}: {e}"))?);
+            }
+            "--shots" => a.shots = Some(val()?),
             "--scale" => a.scale = val()?.parse().map_err(|e| format!("--scale: {e}"))?,
             "--press" => {
                 let v = val()?;
@@ -70,6 +85,9 @@ fn parse_args() -> Result<Args, String> {
             other => return Err(format!("unknown argument {other}")),
         }
     }
+    if let Some(s) = &a.script {
+        a.frames = s.length();
+    }
     if a.rom.is_empty() {
         return Err("--rom <path to your Clay Fighter: Sculptor's Cut ROM> is required".into());
     }
@@ -77,6 +95,9 @@ fn parse_args() -> Result<Args, String> {
 }
 
 fn pads_for(a: &Args, frame: u64) -> [PadState; 4] {
+    if let Some(s) = &a.script {
+        return s.pads(frame);
+    }
     let mut pads = [PadState::default(); 4];
     for &(from, to, bits) in &a.presses {
         if (from..=to).contains(&frame) {
@@ -134,7 +155,16 @@ fn main() -> ExitCode {
             }
         };
     }
-    let mut gpu = if args.shot.is_some() {
+    if let Some(s) = &args.script {
+        m.bus.pif.present = s.ports();
+    }
+    if let Some(dir) = &args.shots {
+        if let Err(e) = std::fs::create_dir_all(dir) {
+            eprintln!("cfgame: could not make {dir}: {e}");
+            return ExitCode::from(1);
+        }
+    }
+    let mut gpu = if args.shot.is_some() || args.shots.is_some() {
         match render::Headless::new(args.scale) {
             Ok(h) => Some(h),
             Err(e) => {
@@ -191,10 +221,20 @@ fn main() -> ExitCode {
         if let Some(g) = gpu.as_mut() {
             g.frame(&out.draws, &out.vi, &out.fb);
             let last = f + 1 == args.frames;
-            let due = match args.shot_every {
-                Some(k) => (f + 1) % k.max(1) == 0 || last,
-                None => last,
-            };
+            let due = args.shot.is_some()
+                && match args.shot_every {
+                    Some(k) => (f + 1) % k.max(1) == 0 || last,
+                    None => last,
+                };
+            if let (Some(dir), Some(s)) = (&args.shots, &args.script) {
+                for (_, name) in s.checkpoints().iter().filter(|c| c.0 == f + 1) {
+                    let (w, h, rgba) = g.capture();
+                    let path = format!("{dir}/{name}.png");
+                    if let Err(e) = png::write(&path, w, h, &rgba) {
+                        eprintln!("cfgame: could not write {path}: {e}");
+                    }
+                }
+            }
             if due {
                 let (w, h, rgba) = g.capture();
                 let name = shot_name(f + 1);

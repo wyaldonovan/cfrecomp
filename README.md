@@ -51,6 +51,12 @@ cfgame --rom <rom> --headless --frames 1000 --shot out\title.png --wav out\title
 
 `--shot-every <k>` writes a numbered screenshot every k frames;
 `--press <from>-<to>:<hexbits>` holds controller-1 buttons over a frame range.
+
+`--script <file> --shots <dir>` plays an input script instead and writes a
+screenshot named after each of its checkpoints. The scripts in
+`crates/cfgame/tests/scripts/` cover attract mode, a VS match, arcade's first
+fight and the options pages; the format is described in
+`crates/cfgame/src/script.rs`. Screenshots go in `out/`, which git ignores.
 The run prints what the game did (instructions, RSP tasks, sound loudness per
 second). `CF_LOG_SP=1` logs RSP tasks, `CF_LOG_TEX=1` texture loads.
 

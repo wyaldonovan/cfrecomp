@@ -1,0 +1,15 @@
+# Attract mode with no input: logos, intro, title menu, story, demo fight,
+# the second story and demo, and the intro again (the loop is ~16500 frames).
+checkpoint 300 logo_quiet
+checkpoint 600 island
+checkpoint 800 clapperboard
+checkpoint 1200 lab
+checkpoint 1800 lab_crowd
+checkpoint 3300 title_menu
+checkpoint 5100 story
+checkpoint 6900 story_end
+checkpoint 8700 demo_fight
+checkpoint 12000 story_two
+checkpoint 15600 demo_two
+checkpoint 17000 intro_again
+end 17000
