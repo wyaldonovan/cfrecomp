@@ -351,3 +351,35 @@ pub fn pads(controls: &Controls, keys: &KeySet, pads: &[(usize, GamepadState)]) 
     }
     (out, present)
 }
+
+/// One line for the controls page: what `player`'s controller sends the
+/// game now, and what it came from (keys held, the gamepad's stick and
+/// buttons), so input nobody means can be traced to its source.
+pub fn live_input(controls: &Controls, keys: &KeySet, gamepads: &[(usize, GamepadState)], player: usize) -> String {
+    let (out, _) = pads(controls, keys, gamepads);
+    let pad = out[player];
+    let sent: Vec<&str> = Control::ALL.iter().filter(|c| pad.buttons & c.bit() != 0).map(|c| c.label()).collect();
+    let mut from = Vec::new();
+    let pc = &controls.players[player];
+    if pc.keyboard && !keys.down.is_empty() {
+        from.push(format!("keys {}", keys.down.join(" ")));
+    }
+    if let Some(g) = pc.pad.and_then(|id| gamepads.iter().find(|(i, _)| *i == id)).map(|(_, g)| g) {
+        if g.left != (0.0, 0.0) {
+            from.push(format!("left stick {:.2}, {:.2}", g.left.0, g.left.1));
+        }
+        if g.right != (0.0, 0.0) {
+            from.push(format!("right stick {:.2}, {:.2}", g.right.0, g.right.1));
+        }
+        if !g.pressed.is_empty() {
+            from.push(format!("buttons {}", g.pressed.join(" ")));
+        }
+    }
+    format!(
+        "Sending: stick {}, {}  {}   From: {}",
+        pad.x,
+        pad.y,
+        if sent.is_empty() { "no buttons".to_string() } else { sent.join(" ") },
+        if from.is_empty() { "nothing held".to_string() } else { from.join(", ") }
+    )
+}

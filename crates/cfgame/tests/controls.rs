@@ -226,3 +226,20 @@ fn a_returning_pad_with_a_new_id_is_adopted() {
     c.players[1].pad = None;
     assert_eq!(c.adopt(&[0, 5]), None);
 }
+
+/// The controls page shows what each player's controller sends the game
+/// and where it came from, so input nobody is pressing can be traced to
+/// its source (a key held, a stick off centre, a gamepad button).
+#[test]
+fn the_live_readout_names_what_the_game_receives_and_its_source() {
+    let c = Controls::default();
+    let mut g = held(&["South"]);
+    g.left = (0.0, -0.6);
+    let text = live_input(&c, &keys(&["KeyD"]), &[(0, g)], 0);
+    assert!(text.contains("A"), "the A button from the gamepad: {text}");
+    assert!(text.contains("KeyD"), "the key held: {text}");
+    assert!(text.contains("South"), "the gamepad button held: {text}");
+    assert!(text.contains("-0.60"), "the gamepad stick: {text}");
+    let idle = live_input(&c, &KeySet::default(), &[(0, GamepadState::default())], 0);
+    assert!(idle.contains("stick 0, 0") && idle.contains("nothing held"), "{idle}");
+}

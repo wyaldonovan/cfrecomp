@@ -35,11 +35,13 @@ pub struct Menu {
     player: usize,
     /// The connected gamepads: gilrs id and name.
     gamepads: Vec<(usize, String)>,
+    /// What each player's controller sends the game now, and from what.
+    live: [String; 2],
 }
 
 impl Menu {
     pub fn new(load_notices: Vec<String>) -> Menu {
-        Menu { open: false, page: Page::Main, waiting_for: None, notice: None, load_notices, player: 0, gamepads: Vec::new() }
+        Menu { open: false, page: Page::Main, waiting_for: None, notice: None, load_notices, player: 0, gamepads: Vec::new(), live: Default::default() }
     }
 
     pub fn page(&self) -> Page {
@@ -57,6 +59,12 @@ impl Menu {
     /// The gamepads connected now, by gilrs id and name, for the controls page.
     pub fn set_gamepads(&mut self, pads: Vec<(usize, String)>) {
         self.gamepads = pads;
+    }
+
+    /// What each player's controller sends the game now (see
+    /// `controls::live_input`), shown on the controls page.
+    pub fn set_live(&mut self, live: [String; 2]) {
+        self.live = live;
     }
 
     /// Shows a message under the menu (a save that failed, say).
@@ -219,6 +227,7 @@ impl Menu {
             }
         });
         ui.add(egui::Slider::new(&mut c.deadzone, 0..=90).text("Stick dead zone %"));
+        ui.label(&self.live[p]);
         egui::Grid::new("bindings").num_columns(2).spacing([16.0, 4.0]).show(ui, |ui| {
             for control in Control::ALL {
                 ui.label(control.label());

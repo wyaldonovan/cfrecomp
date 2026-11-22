@@ -123,6 +123,9 @@ struct App {
     window: Option<Arc<Window>>,
     gpu: Option<Gpu>,
     keys: KeySet,
+    /// The keys held, kept while the menu is open too: for the controls
+    /// page's readout only (the game gets `keys`).
+    held: KeySet,
     gilrs: Option<gilrs::Gilrs>,
     audio: AudioOut,
     next_frame: Instant,
@@ -318,6 +321,8 @@ impl App {
 
     fn frame(&mut self) {
         let (gamepads, pressed) = self.gamepads();
+        let c = &self.settings.controls;
+        self.menu.set_live([0, 1].map(|p| crate::controls::live_input(c, &self.held, &gamepads, p)));
         match &mut self.stage {
             Stage::NeedRom { problem } => {
                 let ui = Ui::FirstRun(problem.clone());
@@ -520,6 +525,10 @@ impl ApplicationHandler for App {
             }
             WindowEvent::KeyboardInput { event: KeyEvent { physical_key: PhysicalKey::Code(code), state, repeat: false, .. }, .. } => {
                 let name = format!("{code:?}");
+                match state {
+                    ElementState::Pressed => self.held.press(&name),
+                    ElementState::Released => self.held.release(&name),
+                }
                 if !self.playing() {
                     if name == MENU_KEY && state == ElementState::Pressed {
                         self.quit = true;
@@ -545,7 +554,10 @@ impl ApplicationHandler for App {
                     }
                 }
             }
-            WindowEvent::Focused(false) => self.keys.clear(),
+            WindowEvent::Focused(false) => {
+                self.keys.clear();
+                self.held.clear();
+            }
             WindowEvent::RedrawRequested => {
                 let now = Instant::now();
                 if now >= self.next_frame {
@@ -595,6 +607,7 @@ pub fn run(opts: Options) -> Result<(), String> {
         window: None,
         gpu: None,
         keys: KeySet::default(),
+        held: KeySet::default(),
         gilrs: gilrs::Gilrs::new().ok(),
         next_frame: Instant::now(),
         error: None,
