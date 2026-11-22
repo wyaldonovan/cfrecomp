@@ -251,6 +251,15 @@ impl Controls {
     /// and a player's gamepad is missing, that player takes it. Returns a
     /// notice when it does.
     pub fn adopt(&mut self, connected: &[usize]) -> Option<String> {
+        // One gamepad, and it is player 2's while player 1's is missing:
+        // player 1 takes it (gilrs ids change from run to run).
+        if let ([only], Some(mine), Some(theirs)) = (connected, self.players[0].pad, self.players[1].pad) {
+            if mine != *only && theirs == *only {
+                self.players[0].pad = Some(theirs);
+                self.players[1].pad = Some(mine);
+                return Some("The only gamepad connected: player 1 plays with it now".into());
+            }
+        }
         let claimed: Vec<usize> = self.players.iter().filter_map(|p| p.pad).collect();
         let free: Vec<usize> = connected.iter().copied().filter(|id| !claimed.contains(id)).collect();
         let [id] = free[..] else { return None };
@@ -298,6 +307,37 @@ pub struct GamepadState {
     pub pressed: Vec<String>,
     pub left: (f32, f32),
     pub right: (f32, f32),
+}
+
+/// Which gamepads' sticks have been seen at rest. A stick counts only after
+/// that: some devices (a second, raw view of a controller) report a stick
+/// pinned at full deflection with nobody touching it.
+#[derive(Debug, Clone, Default)]
+pub struct StickRest {
+    /// (gilrs id, 0 left / 1 right) seen inside the dead zone.
+    rested: Vec<(usize, u8)>,
+}
+
+impl StickRest {
+    /// Zeroes each stick of gamepad `id` not yet seen at rest.
+    pub fn filter(&mut self, id: usize, g: &mut GamepadState, deadzone: u8) {
+        let dz = (deadzone.max(5) as f32) / 100.0;
+        for (side, stick) in [(0u8, &mut g.left), (1u8, &mut g.right)] {
+            let key = (id, side);
+            if !self.rested.contains(&key) {
+                if stick.0.abs() <= dz && stick.1.abs() <= dz {
+                    self.rested.push(key);
+                } else {
+                    *stick = (0.0, 0.0);
+                }
+            }
+        }
+    }
+
+    /// Forgets gamepads not connected now, so one plugged back in rests again.
+    pub fn forget_missing(&mut self, connected: &[usize]) {
+        self.rested.retain(|(id, _)| connected.contains(id));
+    }
 }
 
 /// Full stick deflection a direction gives.

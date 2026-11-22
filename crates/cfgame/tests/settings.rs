@@ -201,3 +201,17 @@ fn no_gamepad_round_trips() {
     assert!(notices.is_empty(), "{notices:?}");
     assert_eq!(back.controls.players[1].pad, None);
 }
+
+/// A gamepad button gilrs could not name ("Unknown") matches nothing and
+/// was only ever bound by a device it cannot read: loading drops it.
+#[test]
+fn an_unknown_pad_button_binding_is_dropped() {
+    use cfgame::controls::{Control, Input};
+    let p = temp("unknownpad", None);
+    let mut s = Settings::default();
+    s.controls.players[0].bindings.push((Control::Right, Input::Pad("Unknown".into())));
+    s.save(&p).unwrap();
+    let (back, _) = Settings::load(&p);
+    assert!(!back.controls.players[0].bindings.iter().any(|(_, i)| *i == Input::Pad("Unknown".into())));
+    assert_eq!(back.controls, Settings::default().controls);
+}

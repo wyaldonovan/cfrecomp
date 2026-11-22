@@ -76,6 +76,13 @@ const PAD_BUTTONS: [gilrs::Button; 19] = {
     ]
 };
 
+/// A connected gamepad gilrs knows the layout of. One it has no mapping
+/// for (a second, raw view of a controller, say) has unnamed buttons and
+/// sticks that can read pinned at full deflection: it is left out.
+fn usable(g: &gilrs::Gamepad) -> bool {
+    g.is_connected() && g.mapping_source() != gilrs::MappingSource::None
+}
+
 fn gamepad_state(g: &gilrs::Gamepad) -> GamepadState {
     use gilrs::Axis;
     GamepadState {
@@ -127,6 +134,10 @@ struct App {
     /// page's readout only (the game gets `keys`).
     held: KeySet,
     gilrs: Option<gilrs::Gilrs>,
+    /// Which gamepads' sticks have been seen at rest.
+    rest: crate::controls::StickRest,
+    /// The gamepads last listed on the console.
+    seen_pads: Vec<String>,
     audio: AudioOut,
     next_frame: Instant,
     error: Option<String>,
@@ -242,15 +253,31 @@ impl App {
     fn poll_gamepads(&mut self) -> (Vec<(usize, GamepadState)>, Vec<String>, Vec<(usize, String)>) {
         let Some(g) = self.gilrs.as_mut() else { return (Vec::new(), Vec::new(), Vec::new()) };
         let mut pressed = Vec::new();
+        let all: Vec<String> = g
+            .gamepads()
+            .filter(|(_, p)| p.is_connected())
+            .map(|(id, p)| format!("{} '{}'{}", usize::from(id) + 1, p.name(), if usable(&p) { "" } else { " (skipped: no layout known)" }))
+            .collect();
+        if all != self.seen_pads {
+            eprintln!("cfgame: gamepads: {}", if all.is_empty() { "none".to_string() } else { all.join(", ") });
+            self.seen_pads = all;
+        }
         while let Some(e) = g.next_event() {
             if let gilrs::EventType::ButtonPressed(b, _) = e.event {
-                pressed.push(format!("{b:?}"));
+                if b != gilrs::Button::Unknown && usable(&g.gamepad(e.id)) {
+                    pressed.push(format!("{b:?}"));
+                }
             }
         }
-        let mut list: Vec<_> = g.gamepads().filter(|(_, p)| p.is_connected()).map(|(id, p)| (usize::from(id), gamepad_state(&p))).collect();
+        let mut list: Vec<_> = g.gamepads().filter(|(_, p)| usable(p)).map(|(id, p)| (usize::from(id), gamepad_state(&p))).collect();
         list.sort_by_key(|(id, _)| *id);
+        let ids: Vec<usize> = list.iter().map(|(id, _)| *id).collect();
+        self.rest.forget_missing(&ids);
+        for (id, state) in &mut list {
+            self.rest.filter(*id, state, self.settings.controls.deadzone);
+        }
         let mut names: Vec<(usize, String)> =
-            g.gamepads().filter(|(_, p)| p.is_connected()).map(|(id, p)| (usize::from(id), p.name().to_string())).collect();
+            g.gamepads().filter(|(_, p)| usable(p)).map(|(id, p)| (usize::from(id), p.name().to_string())).collect();
         names.sort_by_key(|(id, _)| *id);
         (list, pressed, names)
     }
@@ -609,6 +636,8 @@ pub fn run(opts: Options) -> Result<(), String> {
         keys: KeySet::default(),
         held: KeySet::default(),
         gilrs: gilrs::Gilrs::new().ok(),
+        rest: Default::default(),
+        seen_pads: Vec::new(),
         next_frame: Instant::now(),
         error: None,
     };

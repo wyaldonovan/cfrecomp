@@ -243,3 +243,51 @@ fn the_live_readout_names_what_the_game_receives_and_its_source() {
     let idle = live_input(&c, &KeySet::default(), &[(0, GamepadState::default())], 0);
     assert!(idle.contains("stick 0, 0") && idle.contains("nothing held"), "{idle}");
 }
+
+/// A device can report a stick pinned at full deflection with nobody
+/// touching it (a second, raw view of a controller): a stick counts only
+/// once it has been seen at rest, inside the dead zone.
+#[test]
+fn a_stick_counts_only_after_it_has_been_seen_at_rest() {
+    let mut rest = StickRest::default();
+    let pinned = || GamepadState { left: (1.0, 1.0), right: (1.0, 1.0), ..Default::default() };
+    for _ in 0..3 {
+        let mut g = pinned();
+        rest.filter(0, &mut g, 20);
+        assert_eq!((g.left, g.right), ((0.0, 0.0), (0.0, 0.0)), "pinned from the start: ignored");
+    }
+    let mut g = GamepadState { left: (0.05, -0.1), right: (0.0, 0.0), ..Default::default() };
+    rest.filter(0, &mut g, 20);
+    let mut g = GamepadState { left: (0.0, 0.7), right: (1.0, 1.0), ..Default::default() };
+    rest.filter(0, &mut g, 20);
+    assert_eq!(g.left, (0.0, 0.7), "after resting, the stick moves");
+    assert_eq!(g.right, (1.0, 1.0), "the right stick rested too");
+    let mut other = pinned();
+    rest.filter(1, &mut other, 20);
+    assert_eq!(other.left, (0.0, 0.0), "each gamepad rests on its own");
+    rest.forget_missing(&[1]);
+    let mut g = pinned();
+    rest.filter(0, &mut g, 20);
+    assert_eq!(g.left, (0.0, 0.0), "unplugged and back: rests again");
+}
+
+/// With one gamepad plugged in, player 1 plays with it, even when an
+/// earlier run handed it to player 2 (ids change from run to run).
+#[test]
+fn the_only_gamepad_goes_to_player_1() {
+    let mut c = Controls::default();
+    c.players[1].pad = Some(3);
+    let notice = c.adopt(&[3]).expect("a notice");
+    assert_eq!((c.players[0].pad, c.players[1].pad), (Some(3), Some(0)));
+    assert!(notice.contains("player 1"), "{notice}");
+    assert_eq!(c.adopt(&[3]), None, "settled");
+    // Both connected: each keeps their own.
+    let mut c = Controls::default();
+    c.players[1].pad = Some(3);
+    assert_eq!(c.adopt(&[0, 3]), None);
+    // Player 1 set to no gamepad keeps none.
+    let mut c = Controls::default();
+    c.players[0].pad = None;
+    c.players[1].pad = Some(3);
+    assert_eq!(c.adopt(&[3]), None);
+}

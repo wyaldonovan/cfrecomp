@@ -249,6 +249,8 @@ impl Settings {
             }
             field(c, "controls", "deadzone", &mut s.controls.deadzone, |d| *d <= 90, n);
             for (p, pc) in s.controls.players.iter_mut().enumerate() {
+                // An unnamed gamepad button matches nothing: drop it quietly.
+                pc.bindings.retain(|(_, i)| *i != Input::Pad("Unknown".into()));
                 let before = pc.bindings.len();
                 pc.bindings.retain(|(_, i)| *i != Input::Key(MENU_KEY.into()));
                 if pc.bindings.len() != before {
