@@ -409,19 +409,24 @@ impl Rsp {
         let v = |i: u32| self.verts[(i / 2) as usize % 32];
         let tri = [v(a), v(b), v(c)];
         let in_front = tri.iter().all(Self::inside);
-        if in_front && self.geometry & (G_CULL_FRONT | G_CULL_BACK) != 0 {
-            let p: Vec<Vertex> = tri.iter().map(|v| self.project(v)).collect();
-            let cross = (p[1].x - p[0].x) * (p[2].y - p[0].y) - (p[1].y - p[0].y) * (p[2].x - p[0].x);
-            // Screen y points down, so a counter-clockwise (front) face has cross < 0.
-            if (self.geometry & G_CULL_BACK != 0 && cross >= 0.0) || (self.geometry & G_CULL_FRONT != 0 && cross <= 0.0) {
-                return;
-            }
-        }
         let poly = if in_front { tri.to_vec() } else { Self::clip(&tri) };
         if poly.len() < 3 {
             return;
         }
         let pv: Vec<Vertex> = poly.iter().map(|v| self.project(v)).collect();
+        // Facing from the clipped polygon on screen (every corner is in
+        // front of the eye now), so a back face reaching behind the camera
+        // is still culled. Screen y points down: a counter-clockwise (front)
+        // face has a negative signed area.
+        if self.geometry & (G_CULL_FRONT | G_CULL_BACK) != 0 {
+            let area: f32 = (0..pv.len()).map(|i| {
+                let (a, b) = (&pv[i], &pv[(i + 1) % pv.len()]);
+                a.x * b.y - b.x * a.y
+            }).sum();
+            if (self.geometry & G_CULL_BACK != 0 && area >= 0.0) || (self.geometry & G_CULL_FRONT != 0 && area <= 0.0) {
+                return;
+            }
+        }
         let tile = self.tex_on.then_some(self.tex_tile);
         let state = self.render_state(st, tile);
         let mut verts = Vec::with_capacity((pv.len() - 2) * 3);

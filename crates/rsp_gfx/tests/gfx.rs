@@ -355,3 +355,29 @@ fn a_triangle_behind_the_camera_stays_near_the_screen() {
         assert!(v.x.abs() < 3000.0 && v.y.abs() < 3000.0, "a corner far off screen: {},{} w {}", v.x, v.y, v.w);
     }
 }
+
+/// Back faces are culled even when the triangle reaches behind the camera
+/// and is clipped: the walls of a room behind the viewer face away, and
+/// drawing them painted over the floor (the intro lab's grey floor).
+#[test]
+fn a_back_face_reaching_behind_the_camera_is_culled() {
+    let drawn = |order: [u32; 3]| {
+        let mut m = Mem::new();
+        m.identity(0x8000);
+        let mut p = [0i16; 32];
+        p[0] = 1;
+        p[5] = 1;
+        p[10] = 1;
+        p[11] = -1;
+        m.h16(0x8040, &p);
+        m.h16(0x8100, &[640, 480, 511, 0, 640, 480, 511, 0]);
+        m.vtx(0x9000, 0, -50, -20, -10, 0, 0, [255; 4]);
+        m.vtx(0x9000, 1, 50, -20, -10, 0, 0, [255; 4]);
+        m.vtx(0x9000, 2, 0, 30, 1, 0, 0, [255; 4]); // behind the eye
+        let [a, b, c] = order;
+        m.words(0x1000, &[mtx(0x8040, 0x03), mtx(0x8000, 0x02), viewport(0x8100), set_geom(G_CULL_BACK), vtx(0x9000, 3, 0), tri1(a, b, c), ENDDL]);
+        !tris(&m.run(&mut GfxState::default())).is_empty()
+    };
+    let (one, other) = (drawn([0, 1, 2]), drawn([0, 2, 1]));
+    assert!(one != other, "exactly one winding is drawn: {one} {other}");
+}
