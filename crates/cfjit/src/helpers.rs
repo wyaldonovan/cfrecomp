@@ -20,6 +20,7 @@ pub const LEAVE: u32 = 2;
 /// `ctx` is the live context of the running block.
 pub unsafe extern "C" fn helper_exec(ctx: *mut JitCtx, pc: u64, word: u32, in_delay: u32) -> u32 {
     let ctx = unsafe { &mut *ctx };
+    ctx.helper_insns += 1;
     let (cpu, bus) = unsafe { ctx.parts() };
     bus.io_sync(cpu.cycles);
     bus.io_touched = false;

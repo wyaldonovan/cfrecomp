@@ -62,6 +62,8 @@ pub struct Jit {
     lines: HashMap<u32, Vec<u32>>,
     /// Blocks run through the interpreter (code outside RDRAM).
     pub interpreted_blocks: u64,
+    /// Instructions recompiled code handed to the interpreter one at a time.
+    pub helper_insns: u64,
     /// Blocks dropped because their code changed.
     pub invalidated_blocks: u64,
     /// Blocks the interpreter finished because code changed under them.
@@ -114,6 +116,7 @@ impl Jit {
             blocks: HashMap::new(),
             lines: HashMap::new(),
             interpreted_blocks: 0,
+            helper_insns: 0,
             invalidated_blocks: 0,
             handed_over: 0,
             precompiled: 0,
@@ -357,9 +360,11 @@ impl Jit {
             branch_target: 0,
             interp_rest: 0,
             stop: 0,
+            helper_insns: 0,
         };
         // SAFETY: the context points at the live machine for this call only.
         unsafe { f(&mut ctx) };
+        self.helper_insns += ctx.helper_insns;
         let mut stop = ctx.stop != 0;
         if ctx.interp_rest != 0 {
             // Code changed under this block: finish it fetching afresh.

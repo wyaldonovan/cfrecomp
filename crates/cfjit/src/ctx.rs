@@ -21,6 +21,8 @@ pub struct JitCtx {
     /// Set by a helper when the frame loop must look at the next boundary
     /// (a device was touched, COP0 written, an exception taken).
     pub stop: u32,
+    /// Instructions this block ran through the interpreter's helper.
+    pub helper_insns: u64,
 }
 
 impl JitCtx {

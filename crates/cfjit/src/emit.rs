@@ -65,16 +65,21 @@ pub fn emits_natively(word: u32) -> bool {
     is_native_alu(&op) || is_native_branch(&op) || mem_op(&op).is_some() || is_native_cop0(&op) || is_native_fpu(&op)
 }
 
-/// COP1 work done natively (behind a guard: COP1 usable, FR=1, no FP
-/// exception enabled; otherwise the interpreter runs it).
+/// COP1 work done natively (behind a guard: COP1 usable; an operation that
+/// would take an FP exception, or an integer conversion out of range, goes
+/// to the interpreter).
 fn is_native_fpu(op: &Op) -> bool {
     use vr4300::{FpFmt, FpOp};
     match op {
         Op::Mfc1 { .. } | Op::Mtc1 { .. } | Op::Lwc1 { .. } | Op::Swc1 { .. } | Op::Ldc1 { .. } | Op::Sdc1 { .. } => true,
         Op::Fpu { fmt: FpFmt::S | FpFmt::D, op, .. } => matches!(
             op,
-            FpOp::Add | FpOp::Sub | FpOp::Mul | FpOp::Div | FpOp::Abs | FpOp::Mov | FpOp::Neg | FpOp::C(_)
+            FpOp::Add | FpOp::Sub | FpOp::Mul | FpOp::Div | FpOp::Sqrt | FpOp::Abs | FpOp::Mov | FpOp::Neg | FpOp::C(_)
+                | FpOp::RoundW | FpOp::TruncW | FpOp::CeilW | FpOp::FloorW | FpOp::CvtW
+                | FpOp::RoundL | FpOp::TruncL | FpOp::CeilL | FpOp::FloorL | FpOp::CvtL
+                | FpOp::CvtS | FpOp::CvtD
         ),
+        Op::Fpu { fmt: FpFmt::W | FpFmt::L, op: FpOp::CvtS | FpOp::CvtD, .. } => true,
         _ => false,
     }
 }
@@ -182,6 +187,8 @@ struct Emit<'a> {
     exit: Block,
     journal: bool,
     plant: bool,
+    /// While emitting a COP1 instruction: Status.FR (an I8 truth value).
+    fr: Option<Value>,
 }
 
 const fn gpr_off(r: u8) -> i32 {
@@ -314,22 +321,26 @@ impl Emit<'_> {
         (ok, host)
     }
 
-    /// Floating point natively when COP1 is usable, FR=1 and (for anything
-    /// that sets cause bits) no FP exception is enabled; the interpreter
-    /// otherwise. Results match `fpu.rs`: canonical NaNs, cause and flag bits.
+    /// Floating point natively when COP1 is usable, in either register mode
+    /// (FR=1: 32 64-bit registers; FR=0: an odd single is the high half of
+    /// the even register below it, a double the even register). Results,
+    /// cause and flag bits match `fpu.rs`. An operation whose raised bits
+    /// meet an enabled exception, an integer conversion out of range, or a
+    /// rounding mode other than nearest for CVT.W/L goes to the interpreter,
+    /// before anything is written.
     fn fpu(&mut self, insn: Insn, pos: u32, in_delay: bool, op: Op) {
         use vr4300::{FpFmt, FpOp};
         let f = MemFlags::trusted();
         let st = self.b.ins().load(types::I32, f, self.cpu, cop0_off(offset_of!(Cop0, status)));
-        let need = (1i64 << 29) | (1 << 26);
-        let mode = self.b.ins().band_imm(st, need);
-        let mut ok = self.b.ins().icmp_imm(IntCC::Equal, mode, need);
-        let arith = matches!(op, Op::Fpu { op: o, .. } if o != FpOp::Mov);
-        if arith {
+        let cu1 = self.b.ins().band_imm(st, 1i64 << 29);
+        let mut ok = self.b.ins().icmp_imm(IntCC::NotEqual, cu1, 0);
+        let frb = self.b.ins().band_imm(st, 1i64 << 26);
+        self.fr = Some(self.b.ins().icmp_imm(IntCC::NotEqual, frb, 0));
+        if matches!(op, Op::Fpu { op: FpOp::CvtW | FpOp::CvtL, .. }) {
             let fcr = self.b.ins().load(types::I32, f, self.cpu, FCR31_OFF);
-            let en = self.b.ins().band_imm(fcr, 0x1F << 7);
-            let none = self.b.ins().icmp_imm(IntCC::Equal, en, 0);
-            ok = self.b.ins().band(ok, none);
+            let rm = self.b.ins().band_imm(fcr, 3);
+            let nearest = self.b.ins().icmp_imm(IntCC::Equal, rm, 0);
+            ok = self.b.ins().band(ok, nearest);
         }
         let mut host = None;
         match op {
@@ -358,46 +369,51 @@ impl Emit<'_> {
         self.b.switch_to_block(fast);
         match op {
             Op::Mfc1 { rt, fs } => {
-                let v = self.b.ins().load(types::I32, f, self.cpu, fgr_off(fs));
+                let (base, off) = self.fp32(fs);
+                let v = self.b.ins().load(types::I32, f, base, off);
                 let v = self.sext32(v);
                 self.wr(rt, v);
             }
             Op::Mtc1 { rt, fs } => {
                 let v = self.rd(rt);
                 let v = self.low32(v);
-                self.b.ins().store(f, v, self.cpu, fgr_off(fs));
+                let (base, off) = self.fp32(fs);
+                self.b.ins().store(f, v, base, off);
             }
             Op::Lwc1 { ft, .. } => {
                 let w = self.b.ins().load(types::I32, f, host.unwrap(), 0);
                 let w = self.b.ins().bswap(w);
-                self.b.ins().store(f, w, self.cpu, fgr_off(ft));
+                let (base, off) = self.fp32(ft);
+                self.b.ins().store(f, w, base, off);
             }
             Op::Ldc1 { ft, .. } => {
                 let d = self.b.ins().load(types::I64, f, host.unwrap(), 0);
                 let d = self.b.ins().bswap(d);
-                self.b.ins().store(f, d, self.cpu, fgr_off(ft));
+                let (base, off) = self.fp64(ft);
+                self.b.ins().store(f, d, base, off);
             }
             Op::Swc1 { ft, .. } | Op::Sdc1 { ft, .. } => {
+                let word = matches!(op, Op::Swc1 { .. });
                 if self.journal {
                     let h = host.unwrap();
                     let rel = self.b.ins().isub(h, self.rdram);
-                    let size = if matches!(op, Op::Swc1 { .. }) { 4 } else { 8 };
-                    let sz = self.b.ins().iconst(types::I32, size);
+                    let sz = self.b.ins().iconst(types::I32, if word { 4 } else { 8 });
                     let ctx = self.ctxv;
                     let sig = self.journal_sig();
                     self.call(sig, helpers::helper_journal as usize, &[ctx, rel, sz]);
                 }
-                let ty = if matches!(op, Op::Swc1 { .. }) { types::I32 } else { types::I64 };
-                let v = self.b.ins().load(ty, f, self.cpu, fgr_off(ft));
+                let (ty, (base, off)) = if word { (types::I32, self.fp32(ft)) } else { (types::I64, self.fp64(ft)) };
+                let v = self.b.ins().load(ty, f, base, off);
                 let v = self.b.ins().bswap(v);
                 self.b.ins().store(f, v, host.unwrap(), 0);
             }
             Op::Fpu { fmt, op: fop, ft, fs, fd } => {
-                let double = fmt == FpFmt::D;
-                self.fpu_op(double, fop, ft, fs, fd);
+                self.fpu_op(fmt, fop, ft, fs, fd, slow);
+                let _ = FpFmt::S;
             }
             _ => unreachable!("not a native FPU op: {op:?}"),
         }
+        self.fr = None;
         self.bump();
         self.b.ins().jump(join, &[]);
         self.b.switch_to_block(slow);
@@ -406,19 +422,149 @@ impl Emit<'_> {
         self.b.switch_to_block(join);
     }
 
-    fn fpu_op(&mut self, double: bool, fop: vr4300::FpOp, ft: u8, fs: u8, fd: u8) {
-        use vr4300::FpOp;
+    /// Where 32-bit register `n` lives for the current FR mode: (base, offset).
+    fn fp32(&mut self, n: u8) -> (Value, i32) {
+        if n & 1 == 0 {
+            return (self.cpu, fgr_off(n));
+        }
+        let fr = self.fr.expect("inside fpu()");
+        let a = self.b.ins().iconst(self.ptr, fgr_off(n) as i64);
+        let b = self.b.ins().iconst(self.ptr, fgr_off(n - 1) as i64 + 4);
+        let o = self.b.ins().select(fr, a, b);
+        (self.b.ins().iadd(self.cpu, o), 0)
+    }
+
+    /// Where 64-bit register `n` lives for the current FR mode.
+    fn fp64(&mut self, n: u8) -> (Value, i32) {
+        if n & 1 == 0 {
+            return (self.cpu, fgr_off(n));
+        }
+        let fr = self.fr.expect("inside fpu()");
+        let a = self.b.ins().iconst(self.ptr, fgr_off(n) as i64);
+        let b = self.b.ins().iconst(self.ptr, fgr_off(n - 1) as i64);
+        let o = self.b.ins().select(fr, a, b);
+        (self.b.ins().iadd(self.cpu, o), 0)
+    }
+
+    /// Reads register `n` in format `fmt` as a float of the format's width
+    /// (W and L as integers, converted later).
+    fn fp_read(&mut self, fmt: vr4300::FpFmt, n: u8) -> Value {
+        use vr4300::FpFmt;
         let f = MemFlags::trusted();
-        let (ity, fty) = if double { (types::I64, types::F64) } else { (types::I32, types::F32) };
+        match fmt {
+            FpFmt::S => {
+                let (b, o) = self.fp32(n);
+                let i = self.b.ins().load(types::I32, f, b, o);
+                self.b.ins().bitcast(types::F32, MemFlags::new(), i)
+            }
+            FpFmt::D => {
+                let (b, o) = self.fp64(n);
+                let i = self.b.ins().load(types::I64, f, b, o);
+                self.b.ins().bitcast(types::F64, MemFlags::new(), i)
+            }
+            FpFmt::W => {
+                let (b, o) = self.fp32(n);
+                self.b.ins().load(types::I32, f, b, o)
+            }
+            FpFmt::L => {
+                let (b, o) = self.fp64(n);
+                self.b.ins().load(types::I64, f, b, o)
+            }
+        }
+    }
+
+    /// Writes a float result (canonical NaN, as the interpreter writes it).
+    fn fp_write_float(&mut self, n: u8, o: Value, double: bool) {
+        let f = MemFlags::trusted();
+        let (ity, (base, off)) = if double { (types::I64, self.fp64(n)) } else { (types::I32, self.fp32(n)) };
+        let on = self.b.ins().fcmp(FloatCC::Unordered, o, o);
+        let oi = self.b.ins().bitcast(ity, MemFlags::new(), o);
+        let canon = if double { self.b.ins().iconst(types::I64, cfinterp::NAN_D as i64) } else { self.b.ins().iconst(types::I32, cfinterp::NAN_S as i32 as i64) };
+        let out = self.b.ins().select(on, canon, oi);
+        self.b.ins().store(f, out, base, off);
+    }
+
+    /// Raised bits `bits` (I32, in I U O Z V order): to the interpreter if any
+    /// is enabled; otherwise continues in a fresh block, where the caller
+    /// commits. Returns the FCR31 with the new cause and flags applied.
+    fn fp_raise(&mut self, bits: Value, slow: Block) -> Value {
+        let f = MemFlags::trusted();
+        let fcr = self.b.ins().load(types::I32, f, self.cpu, FCR31_OFF);
+        let en = self.b.ins().ushr_imm(fcr, 7);
+        let en = self.b.ins().band_imm(en, 0x1F);
+        let hit = self.b.ins().band(bits, en);
+        let trap = self.b.ins().icmp_imm(IntCC::NotEqual, hit, 0);
+        let commit = self.b.create_block();
+        self.b.ins().brif(trap, slow, &[], commit, &[]);
+        self.b.switch_to_block(commit);
+        let fcr = self.b.ins().band_imm(fcr, !(0x3Fi64 << 12) & 0xFFFF_FFFF);
+        let cause = self.b.ins().ishl_imm(bits, 12);
+        let flags = self.b.ins().ishl_imm(bits, 2);
+        let fcr = self.b.ins().bor(fcr, cause);
+        self.b.ins().bor(fcr, flags)
+    }
+
+    fn fpu_op(&mut self, fmt: vr4300::FpFmt, fop: vr4300::FpOp, ft: u8, fs: u8, fd: u8, slow: Block) {
+        use vr4300::{FpFmt, FpOp};
+        let f = MemFlags::trusted();
+        let double = fmt == FpFmt::D;
         if fop == FpOp::Mov {
-            let v = self.b.ins().load(ity, f, self.cpu, fgr_off(fs));
-            self.b.ins().store(f, v, self.cpu, fgr_off(fd));
+            let (ity, (sb, so), (db, dofs)) = if double { (types::I64, self.fp64(fs), self.fp64(fd)) } else { (types::I32, self.fp32(fs), self.fp32(fd)) };
+            let v = self.b.ins().load(ity, f, sb, so);
+            self.b.ins().store(f, v, db, dofs);
             return;
         }
-        let xi = self.b.ins().load(ity, f, self.cpu, fgr_off(fs));
-        let x = self.b.ins().bitcast(fty, MemFlags::new(), xi);
-        let yi = self.b.ins().load(ity, f, self.cpu, fgr_off(ft));
-        let y = self.b.ins().bitcast(fty, MemFlags::new(), yi);
+        let zero32 = self.b.ins().iconst(types::I32, 0);
+        // Conversions to float: exact or rounded to nearest, no bits raised.
+        if matches!(fop, FpOp::CvtS | FpOp::CvtD) {
+            let a = self.fp_read(fmt, fs);
+            let wide = match fmt {
+                FpFmt::S => self.b.ins().fpromote(types::F64, a),
+                FpFmt::D => a,
+                FpFmt::W | FpFmt::L => self.b.ins().fcvt_from_sint(types::F64, a),
+            };
+            let (o, to_double) = if fop == FpOp::CvtD { (wide, true) } else if fmt == FpFmt::S { (a, false) } else { (self.b.ins().fdemote(types::F32, wide), false) };
+            let fcr = self.fp_raise(zero32, slow);
+            self.fp_write_float(fd, o, to_double);
+            self.b.ins().store(f, fcr, self.cpu, FCR31_OFF);
+            return;
+        }
+        // Conversions to integer: in range, or the interpreter (it raises
+        // the unimplemented-operation exception).
+        if matches!(fop, FpOp::RoundW | FpOp::TruncW | FpOp::CeilW | FpOp::FloorW | FpOp::CvtW | FpOp::RoundL | FpOp::TruncL | FpOp::CeilL | FpOp::FloorL | FpOp::CvtL) {
+            let a = self.fp_read(fmt, fs);
+            let v = if double { a } else { self.b.ins().fpromote(types::F64, a) };
+            let r = match fop {
+                FpOp::TruncW | FpOp::TruncL => self.b.ins().trunc(v),
+                FpOp::CeilW | FpOp::CeilL => self.b.ins().ceil(v),
+                FpOp::FloorW | FpOp::FloorL => self.b.ins().floor(v),
+                _ => self.b.ins().nearest(v),
+            };
+            let wide = matches!(fop, FpOp::RoundL | FpOp::TruncL | FpOp::CeilL | FpOp::FloorL | FpOp::CvtL);
+            let (lo, hi) = if wide { (-9.223_372_036_854_775_8e18f64, 9.223_372_036_854_775_8e18f64) } else { (-2147483648.0, 2147483648.0) };
+            let lo = self.b.ins().f64const(Ieee64::with_bits(lo.to_bits()));
+            let hi = self.b.ins().f64const(Ieee64::with_bits(hi.to_bits()));
+            let ge = self.b.ins().fcmp(FloatCC::GreaterThanOrEqual, r, lo);
+            let lt = self.b.ins().fcmp(FloatCC::LessThan, r, hi);
+            let fits = self.b.ins().band(ge, lt); // false for NaN
+            let go = self.b.create_block();
+            self.b.ins().brif(fits, go, &[], slow, &[]);
+            self.b.switch_to_block(go);
+            let fcr = self.fp_raise(zero32, slow);
+            if wide {
+                let i = self.b.ins().fcvt_to_sint_sat(types::I64, r);
+                let (b, o) = self.fp64(fd);
+                self.b.ins().store(f, i, b, o);
+            } else {
+                let i = self.b.ins().fcvt_to_sint_sat(types::I32, r);
+                let (b, o) = self.fp32(fd);
+                self.b.ins().store(f, i, b, o);
+            }
+            self.b.ins().store(f, fcr, self.cpu, FCR31_OFF);
+            return;
+        }
+        let x = self.fp_read(fmt, fs);
+        let y = self.fp_read(fmt, ft);
         let inf = if double { self.b.ins().f64const(Ieee64::with_bits(f64::INFINITY.to_bits())) } else { self.b.ins().f32const(Ieee32::with_bits(f32::INFINITY.to_bits())) };
         let zero = if double { self.b.ins().f64const(Ieee64::with_bits(0)) } else { self.b.ins().f32const(Ieee32::with_bits(0)) };
         let bit = |e: &mut Self, c: Value, k: i64| {
@@ -438,22 +584,14 @@ impl Emit<'_> {
             let unord = self.b.ins().fcmp(FloatCC::Unordered, x, y);
             let eq = self.b.ins().fcmp(FloatCC::Equal, x, y);
             let lt = self.b.ins().fcmp(FloatCC::LessThan, x, y);
-            let fls = self.b.ins().iconst(types::I8, 0);
-            let tru = self.b.ins().iconst(types::I8, 1);
             let pick = |e: &mut Self, on: bool, c: Value| if on { c } else { e.b.ins().iconst(types::I8, 0) };
             let a = pick(self, cond & 1 != 0, unord);
             let b2 = pick(self, cond & 2 != 0, eq);
             let c2 = pick(self, cond & 4 != 0, lt);
             let r = self.b.ins().bor(a, b2);
             let r = self.b.ins().bor(r, c2);
-            let _ = (fls, tru);
             let vbits = if cond & 8 != 0 { bit(self, unord, V) } else { self.b.ins().iconst(types::I32, 0) };
-            let fcr = self.b.ins().load(types::I32, f, self.cpu, FCR31_OFF);
-            let fcr = self.b.ins().band_imm(fcr, !(0x3Fi64 << 12) & 0xFFFF_FFFF);
-            let cause = self.b.ins().ishl_imm(vbits, 12);
-            let flags = self.b.ins().ishl_imm(vbits, 2);
-            let fcr = self.b.ins().bor(fcr, cause);
-            let fcr = self.b.ins().bor(fcr, flags);
+            let fcr = self.fp_raise(vbits, slow);
             let set = self.b.ins().bor_imm(fcr, 1 << 23);
             let clr = self.b.ins().band_imm(fcr, !(1i64 << 23) & 0xFFFF_FFFF);
             let fcr = self.b.ins().select(r, set, clr);
@@ -463,6 +601,11 @@ impl Emit<'_> {
         let (o, bits) = match fop {
             FpOp::Abs => (self.b.ins().fabs(x), self.b.ins().iconst(types::I32, 0)),
             FpOp::Neg => (self.b.ins().fneg(x), self.b.ins().iconst(types::I32, 0)),
+            FpOp::Sqrt => {
+                // V: the square root of a number below zero.
+                let neg = self.b.ins().fcmp(FloatCC::LessThan, x, zero);
+                (self.b.ins().sqrt(x), bit(self, neg, V))
+            }
             _ => {
                 let o = match fop {
                     FpOp::Add => self.b.ins().fadd(x, y),
@@ -502,18 +645,8 @@ impl Emit<'_> {
                 (o, bits)
             }
         };
-        // Canonical NaN, as the interpreter writes it.
-        let on = isnan(self, o);
-        let oi = self.b.ins().bitcast(ity, MemFlags::new(), o);
-        let canon = if double { self.b.ins().iconst(types::I64, cfinterp::NAN_D as i64) } else { self.b.ins().iconst(types::I32, cfinterp::NAN_S as i32 as i64) };
-        let out = self.b.ins().select(on, canon, oi);
-        self.b.ins().store(f, out, self.cpu, fgr_off(fd));
-        let fcr = self.b.ins().load(types::I32, f, self.cpu, FCR31_OFF);
-        let fcr = self.b.ins().band_imm(fcr, !(0x3Fi64 << 12) & 0xFFFF_FFFF);
-        let cause = self.b.ins().ishl_imm(bits, 12);
-        let flags = self.b.ins().ishl_imm(bits, 2);
-        let fcr = self.b.ins().bor(fcr, cause);
-        let fcr = self.b.ins().bor(fcr, flags);
+        let fcr = self.fp_raise(bits, slow);
+        self.fp_write_float(fd, o, double);
         self.b.ins().store(f, fcr, self.cpu, FCR31_OFF);
     }
 
@@ -1155,7 +1288,7 @@ fn build_block(func: &mut cranelift_codegen::ir::Function, fctx: &mut FunctionBu
         let zero = b.ins().iconst(types::I32, 0);
         b.def_var(pend, zero);
         let (journal, plant) = (o.journal, o.plant);
-        let mut e = Emit { b, ptr, ctxv, cpu, rdram, code_lines, pend, exec, two, three, exit, journal, plant };
+        let mut e = Emit { b, ptr, ctxv, cpu, rdram, code_lines, pend, exec, two, three, exit, journal, plant, fr: None };
 
         let mut ended = false;
         let mut i = 0;
