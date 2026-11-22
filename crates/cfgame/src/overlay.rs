@@ -12,6 +12,7 @@ pub enum Page {
     Audio,
     Controls,
     Text,
+    Game,
 }
 
 #[derive(Debug, Clone)]
@@ -111,6 +112,10 @@ impl Menu {
                         ui.add(egui::Slider::new(&mut s.audio.volume, 0..=100).text("Volume"));
                     }
                     Page::Controls => self.controls(ui, &mut s.controls),
+                    Page::Game => {
+                        ui.checkbox(&mut s.game.unlock_all, "All characters from the start");
+                        ui.label("At character select, put the cursor on a \"?\" box and press R to pick a secret fighter.");
+                    }
                     Page::Text => {
                         ui.checkbox(&mut s.text.replace, "Sharp text");
                         ui.label("Redraws the game's lettering from a vector font at full resolution.");
@@ -143,7 +148,7 @@ impl Menu {
             if ui.button("Resume").clicked() {
                 action = Some(MenuAction::Resume);
             }
-            for (label, page) in [("Video", Page::Video), ("Audio", Page::Audio), ("Controls", Page::Controls), ("Text", Page::Text)] {
+            for (label, page) in [("Video", Page::Video), ("Audio", Page::Audio), ("Controls", Page::Controls), ("Text", Page::Text), ("Game", Page::Game)] {
                 if ui.button(label).clicked() {
                     self.page = page;
                     self.notice = None;

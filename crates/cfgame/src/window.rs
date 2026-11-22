@@ -360,6 +360,9 @@ impl App {
         let Stage::Playing { machine, exec } = &mut self.stage else { return };
         let (pads, present) = pads(&self.settings.controls, &self.keys, &gamepads);
         machine.bus.pif.present = present;
+        if self.settings.game.unlock_all {
+            crate::game::apply(&mut machine.bus.rdram, &crate::game::UNLOCK_ALL);
+        }
         let out = machine.run_frame_with(pads, exec.as_mut());
         self.audio.push(&out.samples, out.sample_rate);
         self.draw(Some(&out), Ui::None);

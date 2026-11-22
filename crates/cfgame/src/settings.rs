@@ -20,6 +20,7 @@ pub struct Settings {
     pub audio: Audio,
     pub controls: Controls,
     pub text: Text,
+    pub game: Game,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -141,6 +142,19 @@ impl Default for Text {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Game {
+    /// Every secret fighter selectable from the start.
+    pub unlock_all: bool,
+}
+
+impl Default for Game {
+    fn default() -> Self {
+        Game { unlock_all: true }
+    }
+}
+
 /// `cfgame.toml` beside the executable.
 pub fn settings_path() -> PathBuf {
     let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("cfgame"));
@@ -204,7 +218,7 @@ impl Settings {
             }
         };
         let n = &mut notices;
-        unknown(&t, "", &["rom", "video", "audio", "controls", "text"], n);
+        unknown(&t, "", &["rom", "video", "audio", "controls", "text", "game"], n);
         field(&t, "", "rom", &mut s.rom, |_| true, n);
         if let Some(v) = section(&t, "video", n) {
             unknown(v, "video", &["scale", "aspect", "filter", "vsync", "window"], n);
@@ -241,6 +255,10 @@ impl Settings {
                     n.push(format!("player {} had Esc bound; Esc always opens the menu, so it was dropped", p + 1));
                 }
             }
+        }
+        if let Some(g) = section(&t, "game", n) {
+            unknown(g, "game", &["unlock_all"], n);
+            field(g, "game", "unlock_all", &mut s.game.unlock_all, |_| true, n);
         }
         if let Some(x) = section(&t, "text", n) {
             unknown(x, "text", &["replace"], n);

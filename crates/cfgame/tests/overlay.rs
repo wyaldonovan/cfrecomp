@@ -76,7 +76,7 @@ fn esc_menu_lists_the_pages() {
     let mut h = Harness::new();
     h.frame(Vec::new());
     h.frame(Vec::new());
-    for label in ["Resume", "Video", "Audio", "Controls", "Text", "Quit"] {
+    for label in ["Resume", "Video", "Audio", "Controls", "Text", "Game", "Quit"] {
         assert!(h.has(label), "{label} missing from {:?}", h.texts.iter().map(|t| &t.0).collect::<Vec<_>>());
     }
     assert!(matches!(h.click("Resume"), Some(MenuAction::Resume)));

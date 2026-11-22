@@ -52,8 +52,13 @@ run without changing the remembered one.
 
 **Esc** opens the menu (the game pauses): Video (resolution 1x to 8x or
 match the window, 4:3 or stretched, texture filtering, windowed, borderless
-or fullscreen, vsync), Audio (volume), Controls and Text (sharp text on or
-off). Changes apply at once.
+or fullscreen, vsync), Audio (volume), Controls, Text (sharp text on or
+off) and Game. Changes apply at once.
+
+**All characters** are selectable from the start (Game page, on by default):
+at character select, put the cursor on a "?" box and press R to cycle
+through the secret fighters (Boogerman, High Five, Earthworm Jim, Sumo
+Santa).
 
 **Controls**, rebindable per player in the menu (click a control, then press
 a key or gamepad button; Esc cancels and always opens the menu):

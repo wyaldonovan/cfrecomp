@@ -10,7 +10,8 @@
 //! checkpoints, with `index.txt`, for authoring `render/glyphs.toml`; the
 //! textures are the game's, so the directory belongs in `build/`.
 //! `--sharp-text` redraws the game's letters from the vector fonts in
-//! screenshots (the window follows the Text setting instead).
+//! screenshots (the window follows the Text setting instead). `--unlock-all`
+//! makes every secret fighter selectable (the window follows the Game setting).
 //!
 //! Engines: the recompiler by default; `--interpret` runs the reference
 //! interpreter, `--verify` checks every recompiled block against it.
@@ -38,6 +39,7 @@ struct Args {
     shots: Option<String>,
     dump_glyphs: Option<String>,
     sharp_text: bool,
+    unlock_all: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -62,6 +64,7 @@ fn parse_args() -> Result<Args, String> {
         shots: None,
         dump_glyphs: None,
         sharp_text: false,
+        unlock_all: false,
     };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
@@ -83,6 +86,7 @@ fn parse_args() -> Result<Args, String> {
             "--shots" => a.shots = Some(val()?),
             "--dump-glyphs" => a.dump_glyphs = Some(val()?),
             "--sharp-text" => a.sharp_text = true,
+            "--unlock-all" => a.unlock_all = true,
             "--scale" => {
                 let k: u32 = val()?.parse().map_err(|e| format!("--scale: {e}"))?;
                 if !(1..=render::MAX_SCALE).contains(&k) {
@@ -229,6 +233,9 @@ fn main() -> ExitCode {
     let mut audio_rate = 0u32;
     let (mut tris, mut texrects, mut fills, mut cimgs, mut synced) = (0usize, 0usize, 0usize, 0usize, 0usize);
     for f in 0..args.frames {
+        if args.unlock_all {
+            cfgame::game::apply(&mut m.bus.rdram, &cfgame::game::UNLOCK_ALL);
+        }
         let out = m.run_frame_with(pads_for(&args, f), exec.as_mut());
         for l in &out.draws {
             synced += l.full_sync as usize;
