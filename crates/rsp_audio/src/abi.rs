@@ -351,7 +351,8 @@ impl AudioState {
     /// 8 samples at a time: each output is the input times `gain`, plus h1
     /// and h2 times the previous group's last two outputs, plus the earlier
     /// inputs of the group through h2 scaled by `gain`, shifted down 14.
-    /// History (the last two outputs) at `w1`.
+    /// The state at `w1` is the microcode's 8 bytes: the last four outputs
+    /// (the history is the last two). The game keeps other data after it.
     fn polef(&mut self, rdram: &mut [u8], flags: u8, gain: u16, w1: u32) {
         if self.count == 0 {
             return;
@@ -359,10 +360,11 @@ impl AudioState {
         let state = self.seg(w1);
         let (mut l1, mut l2): (i64, i64) = (0, 0);
         if flags & A_INIT == 0 {
-            l1 = Self::rd16(rdram, state + 28) as i64;
-            l2 = Self::rd16(rdram, state + 30) as i64;
+            l1 = Self::rd16(rdram, state + 4) as i64;
+            l2 = Self::rd16(rdram, state + 6) as i64;
         }
         let gain = gain as i64;
+        let mut tail = [0i16; 4];
         let h1: [i64; 8] = std::array::from_fn(|i| self.book[i] as i64);
         let h2: [i64; 8] = std::array::from_fn(|i| self.book[8 + i] as i64);
         let h2g: [i64; 8] = std::array::from_fn(|i| ((h2[i] * gain) >> 14) as i16 as i64);
@@ -378,8 +380,10 @@ impl AudioState {
                 self.set(self.output + (g * 8 + i) * 2, out[i]);
             }
             (l1, l2) = (out[6] as i64, out[7] as i64);
+            tail.copy_from_slice(&out[4..8]);
         }
-        Self::wr16(rdram, state + 28, l1 as i16);
-        Self::wr16(rdram, state + 30, l2 as i16);
+        for (k, v) in tail.iter().enumerate() {
+            Self::wr16(rdram, state + k * 2, *v);
+        }
     }
 }

@@ -445,3 +445,24 @@ fn adpcm_output_starts_with_the_saved_last_frame() {
     assert_eq!(m.get16(0x3000, 16), last, "the saved last frame comes first");
     assert_eq!(m.get16(0x3020, 16), vec![1; 16], "then the decoded frame");
 }
+
+/// The pole filter's state is the microcode's 8 bytes (its last four
+/// outputs); the game keeps other data right after it. Writing history at
+/// +28 overwrote a field of the game's reverb structure every frame.
+#[test]
+fn polef_writes_only_its_8_byte_state() {
+    let mut m = Mem::new();
+    let mut st = AudioState::default();
+    let after: Vec<i16> = (0..12).map(|i| 0x0101 * (i + 1)).collect();
+    m.put16(0x5008, &after);
+    m.put16(0x4000, &[0x2000i16; 16]);
+    let mut c = vec![(0x0B00_0020, 0x4000)];
+    c.extend(load_to(&mut m, 0x100, &[100, 200, 300, 400, 500, 600, 700, 800]));
+    c.push(setbuff(0x100, 0x200, 16));
+    c.push((0x0E01_4000, 0x5000));
+    c.extend(save_from(0x200, 8));
+    m.run(&mut st, &c);
+    let out = m.get16(0x3000, 8);
+    assert_eq!(m.get16(0x5008, 12), after, "bytes after the state untouched");
+    assert_eq!(m.get16(0x5000, 4), out[4..8].to_vec(), "the state is the last four outputs");
+}
