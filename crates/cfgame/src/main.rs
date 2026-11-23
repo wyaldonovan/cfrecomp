@@ -13,7 +13,7 @@
 //! screenshots (the window follows the Text setting instead). `--unlock-all`
 //! makes every secret fighter selectable (the window follows the Game setting).
 //!
-//! Online: `--host [--loopback]` or `--join <code>` with `--script` plays
+//! Online: `--host` or `--join <code>` (both `--loopback` on one PC) with `--script` plays
 //! the script against another instance, each side its own player's part,
 //! and prints checksums to compare (`--delay <frames>`, default 2).
 //!
@@ -411,16 +411,29 @@ fn online(args: &Args, m: &mut Machine, exec: &mut dyn Executor, rom: [u8; 32]) 
     };
     let hello = netplay::Hello { protocol: netplay::PROTOCOL, build: env!("CFGAME_BUILD").into(), rom, key: 0 };
     let mut lobby = Lobby::new(hello, Some(args.delay), std::env::current_dir().unwrap_or_default());
+    let on_loopback = |s: &std::net::UdpSocket| -> Result<std::net::SocketAddrV4, String> {
+        Ok(std::net::SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, s.local_addr().map_err(|e| e.to_string())?.port()))
+    };
     if let Some(code) = &args.join {
-        if let Err(e) = lobby.join(code) {
+        let joined = if args.loopback {
+            lobby.join_with(code, move |key| {
+                let s = netplay::bind_any().map_err(|e| e.to_string())?;
+                let here = on_loopback(&s)?;
+                Ok(cfgame::lobby::Joiner { socket: s, reply: Some(netplay::JoinCode { public: here, lan: here, key }) })
+            })
+        } else {
+            lobby.join(code)
+        };
+        if let Err(e) = joined {
             eprintln!("cfgame: {e}");
             return ExitCode::from(1);
         }
     } else if args.loopback {
-        lobby.host_with(|| {
+        lobby.host_with(move || {
             let s = netplay::bind_any().map_err(|e| e.to_string())?;
-            let here = std::net::SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, s.local_addr().map_err(|e| e.to_string())?.port());
-            Ok((s, netplay::JoinCode { public: here, lan: here, key: netplay::random_key() }, None))
+            let here = on_loopback(&s)?;
+            let code = netplay::JoinCode { public: here, lan: here, key: netplay::random_key() };
+            Ok(cfgame::lobby::Hosted { socket: s, code, note: None, mapping: None })
         });
     } else {
         lobby.host();
@@ -479,5 +492,6 @@ fn online(args: &Args, m: &mut Machine, exec: &mut dyn Executor, rom: [u8; 32]) 
         }
     }
     println!("ping {:?} ms", session.ping_ms());
+    lobby.shutdown();
     ExitCode::SUCCESS
 }

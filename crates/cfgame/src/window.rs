@@ -311,8 +311,8 @@ impl App {
         match action {
             Some(MenuAction::Resume) => self.menu.toggle(),
             Some(MenuAction::Quit) => {
-                // Tell the other player, if online.
-                self.lobby.cancel();
+                // Tell the other player, if online; free the router's port.
+                self.lobby.shutdown();
                 self.quit = true;
             }
             Some(MenuAction::Changed(s)) => self.apply(s),
@@ -331,6 +331,11 @@ impl App {
                 }
             }
             Some(MenuAction::Rematch) => self.lobby.rematch(),
+            Some(MenuAction::Reply(code)) => {
+                if let Err(e) = self.lobby.add_reply(&code) {
+                    self.menu.say(e);
+                }
+            }
             Some(MenuAction::LeaveOnline) => self.lobby.leave(),
             None => {}
         }
@@ -651,7 +656,7 @@ impl ApplicationHandler for App {
         }
         match event {
             WindowEvent::CloseRequested => {
-                self.lobby.cancel();
+                self.lobby.shutdown();
                 el.exit();
             }
             WindowEvent::Resized(size) => {

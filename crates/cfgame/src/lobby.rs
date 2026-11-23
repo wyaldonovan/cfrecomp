@@ -1,17 +1,37 @@
-//! The online menu's state: hosting (learning the public address, then
-//! waiting with a join code), joining, playing, and the end of a session
-//! with its rematch. The window drives it once per frame and draws its
-//! `View`; the session itself is run by the window (it needs the machine).
+//! The online menu's state: hosting (mapping a port on the router or
+//! learning the public address, then waiting with a join code), joining
+//! (with a reply code for the host when routers need it), playing, and the
+//! end of a session with its rematch. The window drives it once per frame
+//! and draws its `View`; the session itself is run by the window (it needs
+//! the machine).
 
 use crate::online::{End, Role, Session};
-use netplay::{Connecting, Hello, JoinCode, Status};
-use std::net::UdpSocket;
+use netplay::{Connecting, Hello, JoinCode, Mapping, Status};
+use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};
 use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver};
+use std::time::{Duration, Instant};
 
-/// What hosting needs before it can wait: a socket, the join code for it,
-/// and a note for the player (e.g. that only the same network will work).
-type Prepared = Result<(UdpSocket, JoinCode, Option<String>), String>;
+/// A host ready to wait: its socket, the join code for it, a note for the
+/// player (e.g. that only the same network will work), and the router's
+/// port mapping if one was made.
+pub struct Hosted {
+    pub socket: UdpSocket,
+    pub code: JoinCode,
+    pub note: Option<String>,
+    pub mapping: Option<Mapping>,
+}
+
+/// A joiner ready to connect: its socket, and the reply code the host can
+/// paste when the routers need both sides to send (none if this machine's
+/// public address could not be learned).
+pub struct Joiner {
+    pub socket: UdpSocket,
+    pub reply: Option<JoinCode>,
+}
+
+/// How often the router's mapping is kept alive while waiting.
+const KEEPALIVE: Duration = Duration::from_secs(15);
 
 /// How to start the same session again after it ended.
 enum Again {
@@ -19,11 +39,20 @@ enum Again {
     Join { socket: UdpSocket, code: JoinCode },
 }
 
+impl Again {
+    fn socket(&self) -> &UdpSocket {
+        match self {
+            Again::Host { socket, .. } | Again::Join { socket, .. } => socket,
+        }
+    }
+}
+
 enum State {
     Off,
-    Preparing(Receiver<Prepared>),
+    Preparing(Receiver<Result<Hosted, String>>),
     Hosting { conn: Connecting, code: JoinCode, note: Option<String>, status: String },
-    Joining { conn: Connecting, code: JoinCode, status: String },
+    PreparingJoin { rx: Receiver<Result<Joiner, String>>, code: JoinCode },
+    Joining { conn: Connecting, code: JoinCode, status: String, reply: Option<JoinCode> },
     Playing { session: Box<Session>, code: JoinCode },
     Ended { end: End, again: Option<Again> },
     Failed(String),
@@ -33,10 +62,11 @@ enum State {
 #[derive(Debug, Clone, PartialEq)]
 pub enum View {
     Off,
-    /// Finding this machine's public address.
+    /// Finding this machine's public address (hosting or joining).
     Preparing,
     Hosting { code: String, note: Option<String>, status: String },
-    Joining { status: String },
+    /// `reply`: the code the host can paste if the connection does not come.
+    Joining { status: String, reply: Option<String> },
     Playing { role: Role, ping: Option<u32> },
     Ended { message: String, can_rematch: bool },
     Failed { message: String },
@@ -48,31 +78,55 @@ pub struct Lobby {
     /// Input delay in frames, or `None` to choose it from the ping.
     input_delay: Option<usize>,
     report_dir: PathBuf,
+    /// The router's port mapping, kept for rematches until shutdown.
+    mapping: Option<Mapping>,
+    last_keepalive: Instant,
 }
 
-/// The public address learned over STUN, or the LAN one with a note when
-/// that fails.
-fn prepare_host() -> Prepared {
+/// This machine's address on the local network, with `port`.
+fn lan(port: u16) -> SocketAddrV4 {
+    SocketAddrV4::new(netplay::lan_ipv4().unwrap_or(Ipv4Addr::LOCALHOST), port)
+}
+
+/// A port mapped on the router if it allows (then nobody's router needs
+/// anything else), else the public address learned over STUN, else the LAN
+/// address with a note.
+fn prepare_host() -> Result<Hosted, String> {
     let socket = netplay::bind_any().map_err(|e| format!("Could not open a network port: {e}"))?;
     let port = socket.local_addr().map_err(|e| e.to_string())?.port();
-    let lan = std::net::SocketAddrV4::new(netplay::lan_ipv4().unwrap_or(std::net::Ipv4Addr::LOCALHOST), port);
+    let lan = lan(port);
     let key = netplay::random_key();
-    match netplay::public_addr(&socket, netplay::STUN_SERVERS, std::time::Duration::from_secs(2)) {
-        Ok(public) => Ok((socket, JoinCode { public, lan, key }, None)),
-        Err(_) if !lan.ip().is_loopback() => Ok((
+    if let Ok(m) = netplay::map_udp(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, port), 3600, Duration::from_secs(3)) {
+        let code = JoinCode { public: m.external, lan, key };
+        return Ok(Hosted { socket, code, note: None, mapping: Some(m) });
+    }
+    match netplay::public_addr(&socket, netplay::STUN_SERVERS, Duration::from_secs(2)) {
+        Ok(public) => Ok(Hosted { socket, code: JoinCode { public, lan, key }, note: None, mapping: None }),
+        Err(_) if !lan.ip().is_loopback() => Ok(Hosted {
             socket,
-            JoinCode { public: lan, lan, key },
-            Some("Your public address could not be found, so this code only works for a player on your own network.".into()),
-        )),
+            code: JoinCode { public: lan, lan, key },
+            note: Some("Your public address could not be found, so this code only works for a player on your own network.".into()),
+            mapping: None,
+        }),
         Err(_) => Err("This computer does not seem to be connected to a network.".into()),
     }
+}
+
+/// The joiner's socket and its reply code (its public address over STUN).
+fn prepare_join(key: u32) -> Result<Joiner, String> {
+    let socket = netplay::bind_any().map_err(|e| format!("Could not open a network port: {e}"))?;
+    let port = socket.local_addr().map_err(|e| e.to_string())?.port();
+    let reply = netplay::public_addr(&socket, netplay::STUN_SERVERS, Duration::from_secs(2))
+        .ok()
+        .map(|public| JoinCode { public, lan: lan(port), key });
+    Ok(Joiner { socket, reply })
 }
 
 impl Lobby {
     /// `hello` is this game's build and ROM (its key is set per session);
     /// `input_delay` in frames, `None` to choose it from the ping.
     pub fn new(hello: Hello, input_delay: Option<usize>, report_dir: PathBuf) -> Lobby {
-        Lobby { state: State::Off, hello, input_delay, report_dir }
+        Lobby { state: State::Off, hello, input_delay, report_dir, mapping: None, last_keepalive: Instant::now() }
     }
 
     /// The ROM this game runs (checked against the other player's).
@@ -84,15 +138,15 @@ impl Lobby {
         self.input_delay = frames;
     }
 
-    /// Starts hosting: finds the public address in the background, then
-    /// shows a join code and waits.
+    /// Starts hosting: maps a port or finds the public address in the
+    /// background, then shows a join code and waits.
     pub fn host(&mut self) {
         self.host_with(prepare_host);
     }
 
     /// `host`, with a chosen way to get the socket and code (tests use
     /// loopback).
-    pub fn host_with(&mut self, prepare: impl FnOnce() -> Prepared + Send + 'static) {
+    pub fn host_with(&mut self, prepare: impl FnOnce() -> Result<Hosted, String> + Send + 'static) {
         self.cancel();
         let (tx, rx) = channel();
         std::thread::spawn(move || {
@@ -104,16 +158,38 @@ impl Lobby {
     /// Joins with a pasted code; a code that cannot be read is refused at
     /// once with the reason.
     pub fn join(&mut self, text: &str) -> Result<(), String> {
+        self.join_with(text, prepare_join)
+    }
+
+    /// `join`, with a chosen way to get the socket and reply code.
+    pub fn join_with(&mut self, text: &str, prepare: impl FnOnce(u32) -> Result<Joiner, String> + Send + 'static) -> Result<(), String> {
         let code = JoinCode::decode(text).map_err(|e| e.to_string())?;
-        let socket = netplay::bind_any().map_err(|e| format!("Could not open a network port: {e}"))?;
         self.cancel();
-        self.start_join(socket, code);
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(prepare(code.key));
+        });
+        self.state = State::PreparingJoin { rx, code };
         Ok(())
     }
 
-    fn start_join(&mut self, socket: UdpSocket, code: JoinCode) {
-        let conn = netplay::join(socket, &code, self.hello.clone());
-        self.state = State::Joining { conn, code, status: "Connecting to the host...".into() };
+    /// The host pastes the joiner's reply code: both sides then send to each
+    /// other at once, which gets through most routers.
+    pub fn add_reply(&mut self, text: &str) -> Result<(), String> {
+        let reply = JoinCode::decode(text).map_err(|e| e.to_string())?;
+        match &mut self.state {
+            State::Hosting { conn, .. } => conn.add_candidates(&reply),
+            _ => Err("A reply code is for the host, while waiting for the other player.".into()),
+        }
+    }
+
+    fn start_join(&mut self, socket: UdpSocket, code: JoinCode, reply: Option<JoinCode>, patient: bool) {
+        let mut conn = netplay::join(socket, &code, self.hello.clone());
+        if patient {
+            conn = conn.patient();
+        }
+        let status = if patient { "Waiting for the host to press Rematch..." } else { "Connecting to the host..." };
+        self.state = State::Joining { conn, code, status: status.into(), reply };
     }
 
     fn start_host(&mut self, socket: UdpSocket, code: JoinCode, note: Option<String>) {
@@ -126,31 +202,62 @@ impl Lobby {
     /// Moves the connection along. Returns this machine's role when a
     /// session has just started (the game must then restart from power-on).
     pub fn poll(&mut self) -> Option<Role> {
+        self.keep_alive();
         let state = std::mem::replace(&mut self.state, State::Off);
         let (next, started) = match state {
             State::Preparing(rx) => match rx.try_recv() {
-                Ok(Ok((socket, code, note))) => {
-                    self.start_host(socket, code, note);
+                Ok(Ok(h)) => {
+                    if h.mapping.is_some() {
+                        self.mapping = h.mapping;
+                    }
+                    self.start_host(h.socket, h.code, h.note);
                     return None;
                 }
                 Ok(Err(e)) => (State::Failed(e), None),
                 Err(std::sync::mpsc::TryRecvError::Empty) => (State::Preparing(rx), None),
                 Err(_) => (State::Failed("Hosting stopped unexpectedly.".into()), None),
             },
+            State::PreparingJoin { rx, code } => match rx.try_recv() {
+                Ok(Ok(j)) => {
+                    self.start_join(j.socket, code, j.reply, false);
+                    return None;
+                }
+                Ok(Err(e)) => (State::Failed(e), None),
+                Err(std::sync::mpsc::TryRecvError::Empty) => (State::PreparingJoin { rx, code }, None),
+                Err(_) => (State::Failed("Joining stopped unexpectedly.".into()), None),
+            },
             State::Hosting { mut conn, code, note, .. } => match conn.poll() {
                 Status::Connected => self.begin(conn, code, Role::Host),
                 Status::Failed(e) => (State::Failed(e), None),
                 Status::Waiting(w) => (State::Hosting { conn, code, note, status: w }, None),
             },
-            State::Joining { mut conn, code, .. } => match conn.poll() {
+            State::Joining { mut conn, code, reply, status } => match conn.poll() {
                 Status::Connected => self.begin(conn, code, Role::Join),
                 Status::Failed(e) => (State::Failed(e), None),
-                Status::Waiting(w) => (State::Joining { conn, code, status: w }, None),
+                Status::Waiting(w) => {
+                    // A patient rematch keeps its own words.
+                    let status = if status.starts_with("Waiting for the host") { status } else { w };
+                    (State::Joining { conn, code, status, reply }, None)
+                }
             },
             other => (other, None),
         };
         self.state = next;
         started
+    }
+
+    /// Keeps the router's mapping open while waiting (it lapses after a
+    /// minute or two of silence).
+    fn keep_alive(&mut self) {
+        if self.last_keepalive.elapsed() < KEEPALIVE {
+            return;
+        }
+        self.last_keepalive = Instant::now();
+        match &self.state {
+            State::Hosting { conn, .. } => netplay::keepalive(conn.socket()),
+            State::Ended { again: Some(a), .. } => netplay::keepalive(a.socket()),
+            _ => {}
+        }
     }
 
     fn begin(&self, conn: Connecting, code: JoinCode, role: Role) -> (State, Option<Role>) {
@@ -197,12 +304,13 @@ impl Lobby {
     }
 
     /// The same two players again: the host waits on the same code, the
-    /// joiner joins it.
+    /// joiner joins it and waits however long the host takes to press
+    /// Rematch too.
     pub fn rematch(&mut self) {
         let state = std::mem::replace(&mut self.state, State::Off);
         match state {
             State::Ended { again: Some(Again::Host { socket, code }), .. } => self.start_host(socket, code, None),
-            State::Ended { again: Some(Again::Join { socket, code }), .. } => self.start_join(socket, code),
+            State::Ended { again: Some(Again::Join { socket, code }), .. } => self.start_join(socket, code, None, true),
             other => self.state = other,
         }
     }
@@ -226,12 +334,20 @@ impl Lobby {
         self.state = State::Off;
     }
 
+    /// On quitting: leaves, and takes the port mapping off the router.
+    pub fn shutdown(&mut self) {
+        self.cancel();
+        if let Some(m) = self.mapping.take() {
+            m.remove();
+        }
+    }
+
     pub fn view(&self) -> View {
         match &self.state {
             State::Off => View::Off,
-            State::Preparing(_) => View::Preparing,
+            State::Preparing(_) | State::PreparingJoin { .. } => View::Preparing,
             State::Hosting { code, note, status, .. } => View::Hosting { code: code.encode(), note: note.clone(), status: status.clone() },
-            State::Joining { status, .. } => View::Joining { status: status.clone() },
+            State::Joining { status, reply, .. } => View::Joining { status: status.clone(), reply: reply.map(|r| r.encode()) },
             State::Playing { session, .. } => View::Playing { role: session.role(), ping: session.ping_ms() },
             State::Ended { end, again } => View::Ended { message: end.message(), can_rematch: again.is_some() },
             State::Failed(m) => View::Failed { message: m.clone() },

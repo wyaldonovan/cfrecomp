@@ -72,9 +72,15 @@ from MKKomplete's Sculptor's Cut list. Its arrows use Noto Sans Math (OFL,
 the code shown (Copy puts it on the clipboard) to the other, who pastes it
 and chooses *Join*. No server is involved: the two games connect straight
 to each other and check they run the same build and the same ROM. Both
-restart from power-on; the host is player 1 and drives the menus. Rollback
-netcode (GGRS) keeps the game responsive; *Input delay* (0 to 4 frames,
-default 2) trades a little delay for fewer corrections.
+restart from power-on; the host is player 1 and drives the menus. Each
+player uses their own Player 1 controls. Rollback netcode (GGRS) keeps the
+game responsive; the input delay is chosen from the ping unless set (0 to 4
+frames).
+
+The host's game asks the router to open its port (UPnP / NAT-PMP / PCP)
+and removes it on quitting. If the routers still keep the two apart, the
+joiner's game shows a *reply code*: the host pastes it, and both games
+reach for each other at once, which gets through most routers.
 
 - Nobody can pause an online match: Start does nothing during a fight, and
   the Esc menu does not stop the game (your controller is ignored while it
@@ -84,13 +90,13 @@ default 2) trades a little delay for fewer corrections.
   *Rematch* reconnects the same two players with the same code.
 - If the two games ever stop matching, the match stops for both and a
   `desync-*.txt` report is written beside the game.
-- If players cannot connect, both are probably behind strict routers: the
+- If players still cannot connect, both are behind strict routers: the
   host forwards the UDP port the message names.
 
 Two instances can play each other headless on one PC, to test:
 `cfgame --rom <rom> --headless --script <file> --host --loopback` prints a
-code; `cfgame --rom <rom> --headless --script <file> --join <code>` joins
-it. Each plays its own player's part of the script and prints checksums.
+code; `cfgame --rom <rom> --headless --script <file> --join <code>
+--loopback` joins it. Each plays its own player's part of the script and prints checksums.
 
 **Controls**, rebindable per player in the menu (click a control, then press
 a key or gamepad button; Esc cancels and always opens the menu):

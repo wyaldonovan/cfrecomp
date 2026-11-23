@@ -19,7 +19,8 @@ fn host_on_loopback(l: &mut Lobby) -> String {
     l.host_with(|| {
         let s = netplay::bind_any().map_err(|e| e.to_string())?;
         let here = SocketAddrV4::new(Ipv4Addr::LOCALHOST, s.local_addr().map_err(|e| e.to_string())?.port());
-        Ok((s, netplay::JoinCode { public: here, lan: here, key: netplay::random_key() }, None))
+        let code = netplay::JoinCode { public: here, lan: here, key: netplay::random_key() };
+        Ok(cfgame::lobby::Hosted { socket: s, code, note: None, mapping: None })
     });
     let end = Instant::now() + Duration::from_secs(5);
     loop {
@@ -30,6 +31,15 @@ fn host_on_loopback(l: &mut Lobby) -> String {
         assert!(Instant::now() < end, "never hosted: {:?}", l.view());
         std::thread::sleep(Duration::from_millis(5));
     }
+}
+
+/// Joins on loopback (no STUN), with a loopback reply code.
+fn join_on_loopback(l: &mut Lobby, code: &str) -> Result<(), String> {
+    l.join_with(code, |key| {
+        let s = netplay::bind_any().map_err(|e| e.to_string())?;
+        let here = SocketAddrV4::new(Ipv4Addr::LOCALHOST, s.local_addr().map_err(|e| e.to_string())?.port());
+        Ok(cfgame::lobby::Joiner { socket: s, reply: Some(netplay::JoinCode { public: here, lan: here, key }) })
+    })
 }
 
 /// Polls both until each has started a session (or times out).
@@ -49,7 +59,7 @@ fn until_both_start(a: &mut Lobby, b: &mut Lobby) -> (Role, Role) {
 fn host_join_end_and_rematch() {
     let (mut h, mut j) = (Lobby::new(hello(1), Some(2), dir()), Lobby::new(hello(1), Some(2), dir()));
     let code = host_on_loopback(&mut h);
-    j.join(&code).unwrap();
+    join_on_loopback(&mut j, &code).unwrap();
     assert_eq!(until_both_start(&mut h, &mut j), (Role::Host, Role::Join));
     assert!(h.session().is_some() && j.session().is_some());
     assert!(matches!(h.view(), View::Playing { role: Role::Host, .. }));
@@ -92,7 +102,7 @@ fn a_bad_code_is_refused_with_a_reason() {
 fn a_different_rom_fails_both_sides_plainly() {
     let (mut h, mut j) = (Lobby::new(hello(1), None, dir()), Lobby::new(hello(2), None, dir()));
     let code = host_on_loopback(&mut h);
-    j.join(&code).unwrap();
+    join_on_loopback(&mut j, &code).unwrap();
     let end = Instant::now() + Duration::from_secs(10);
     loop {
         h.poll();
@@ -161,4 +171,28 @@ fn waiting_is_capped() {
     assert_eq!(capped_skip(0, 2), 2);
     assert_eq!(capped_skip(2, 100), 4);
     assert_eq!(capped_skip(4, 1), 4);
+}
+
+/// When routers need both sides to send, the joiner shows a reply code and
+/// the host pastes it: a code for another session is refused, the right
+/// one taken, and the two connect.
+#[test]
+fn the_host_takes_the_joiners_reply_code() {
+    let (mut h, mut j) = (Lobby::new(hello(1), Some(2), dir()), Lobby::new(hello(1), Some(2), dir()));
+    let code = host_on_loopback(&mut h);
+    join_on_loopback(&mut j, &code).unwrap();
+    let end = Instant::now() + Duration::from_secs(5);
+    let reply = loop {
+        j.poll();
+        if let View::Joining { reply: Some(r), .. } = j.view() {
+            break r;
+        }
+        assert!(Instant::now() < end, "{:?}", j.view());
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    let other = netplay::JoinCode { key: 12345, ..netplay::JoinCode::decode(&reply).unwrap() }.encode();
+    assert!(h.add_reply(&other).is_err(), "a reply for another session is refused");
+    h.add_reply(&reply).unwrap();
+    assert!(j.add_reply(&reply).is_err(), "only the host takes reply codes");
+    assert_eq!(until_both_start(&mut h, &mut j), (Role::Host, Role::Join));
 }

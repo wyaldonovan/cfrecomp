@@ -29,6 +29,8 @@ pub enum MenuAction {
     Rematch,
     /// Online: leave (or cancel) and play offline.
     LeaveOnline,
+    /// Online, hosting: the joiner's reply code.
+    Reply(String),
 }
 
 pub struct Menu {
@@ -48,13 +50,15 @@ pub struct Menu {
     online: crate::lobby::View,
     /// The join code being typed or pasted.
     join_text: String,
+    /// The joiner's reply code, pasted by the host.
+    reply_text: String,
     /// What each player's controller sends the game now, and from what.
     live: [String; 2],
 }
 
 impl Menu {
     pub fn new(load_notices: Vec<String>) -> Menu {
-        Menu { open: false, page: Page::Main, waiting_for: None, notice: None, load_notices, player: 0, gamepads: Vec::new(), live: Default::default(), online: crate::lobby::View::Off, join_text: String::new() }
+        Menu { open: false, page: Page::Main, waiting_for: None, notice: None, load_notices, player: 0, gamepads: Vec::new(), live: Default::default(), online: crate::lobby::View::Off, join_text: String::new(), reply_text: String::new() }
     }
 
     pub fn page(&self) -> Page {
@@ -243,12 +247,30 @@ impl Menu {
                     ui.small(n);
                 }
                 ui.label(status);
+                ui.add_space(6.0);
+                ui.small("Not connecting after a few seconds? Ask the other player for the reply code their game shows, and paste it here:");
+                ui.horizontal(|ui| {
+                    ui.add(egui::TextEdit::singleline(&mut self.reply_text).hint_text("Paste the reply code").desired_width(300.0));
+                    if ui.button("Use").clicked() {
+                        action = Some(MenuAction::Reply(self.reply_text.trim().to_string()));
+                    }
+                });
                 if ui.button("Cancel").clicked() {
                     action = Some(MenuAction::LeaveOnline);
                 }
             }
-            View::Joining { status } => {
+            View::Joining { status, reply } => {
                 ui.label(status);
+                if let Some(r) = reply {
+                    ui.add_space(6.0);
+                    ui.small("If it does not connect within a few seconds, send this reply code to the host:");
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new(&r).monospace().size(18.0).color(gold));
+                        if ui.button("Copy").clicked() {
+                            ui.ctx().copy_text(r.clone());
+                        }
+                    });
+                }
                 if ui.button("Cancel").clicked() {
                     action = Some(MenuAction::LeaveOnline);
                 }
