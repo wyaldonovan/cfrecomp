@@ -67,8 +67,9 @@ struct Shared {
     inbox: Mutex<Inbox>,
 }
 
-/// Relays on background threads; dropping it (or `shutdown`) sends what is
-/// queued for a second at most and stops them.
+/// Relays on background threads. Dropping it (or `shutdown`) returns at
+/// once: a closing thread sends what is queued (a second at most) and then
+/// stops them.
 pub struct Pool {
     shared: Arc<Shared>,
     threads: Vec<JoinHandle<()>>,
@@ -137,32 +138,88 @@ impl Pool {
         self.shared.relays.iter().filter(|r| r.connected.load(Ordering::SeqCst)).count()
     }
 
-    /// Sends what is queued to the connected relays (a second at most),
-    /// then stops every thread.
-    pub fn shutdown(self) {}
+    /// Returns at once; what is queued is sent to the connected relays
+    /// (a second at most) and every thread stopped in the background.
+    /// `Closing::wait` waits for that, for a caller about to exit.
+    pub fn shutdown(mut self) -> Closing {
+        self.close()
+    }
+
+    fn close(&mut self) -> Closing {
+        let threads = std::mem::take(&mut self.threads);
+        if threads.is_empty() {
+            return Closing { closer: None };
+        }
+        let shared = self.shared.clone();
+        let closer = std::thread::Builder::new().name("nostr pool closing".into()).spawn({
+            let shared = shared.clone();
+            move || finish(&shared, threads)
+        });
+        match closer {
+            Ok(h) => Closing { closer: Some(h) },
+            Err(_) => {
+                // No thread for the goodbye: stop at once instead.
+                shared.stop.store(true, Ordering::SeqCst);
+                Closing { closer: None }
+            }
+        }
+    }
 }
 
 impl Drop for Pool {
     fn drop(&mut self) {
-        let end = Instant::now() + Duration::from_secs(1);
-        while Instant::now() < end
-            && self.shared.relays.iter().any(|r| r.connected.load(Ordering::SeqCst) && !r.outbox.lock().unwrap().is_empty())
-        {
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        self.shared.stop.store(true, Ordering::SeqCst);
-        // Threads notice within a read tick, but one may be stuck in a DNS
-        // lookup: wait a little, then leave it to finish on its own.
-        let end = Instant::now() + Duration::from_secs(1);
-        while Instant::now() < end && self.threads.iter().any(|t| !t.is_finished()) {
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        for t in std::mem::take(&mut self.threads) {
-            if t.is_finished() {
-                let _ = t.join();
+        let _ = self.close();
+    }
+}
+
+/// The pool's relay threads finishing after `Pool::shutdown`.
+pub struct Closing {
+    closer: Option<JoinHandle<bool>>,
+}
+
+impl Closing {
+    /// Waits up to `max` for the queued messages to go out and the threads
+    /// to stop; true when they did (in time).
+    pub fn wait(mut self, max: Duration) -> bool {
+        let Some(h) = self.closer.take() else { return true };
+        let end = Instant::now() + max;
+        while !h.is_finished() {
+            if Instant::now() >= end {
+                return false;
             }
+            std::thread::sleep(Duration::from_millis(2).min(end.saturating_duration_since(Instant::now())));
+        }
+        h.join().unwrap_or(false)
+    }
+}
+
+/// On the closing thread: sends what is queued (a second at most), stops
+/// the relay threads and joins those that end within a second; true when
+/// everything went and every thread ended.
+fn finish(shared: &Shared, threads: Vec<JoinHandle<()>>) -> bool {
+    let pending = || shared.relays.iter().any(|r| r.connected.load(Ordering::SeqCst) && !r.outbox.lock().unwrap().is_empty());
+    let end = Instant::now() + Duration::from_secs(1);
+    while Instant::now() < end && pending() {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let sent = !pending();
+    shared.stop.store(true, Ordering::SeqCst);
+    // Threads notice within a read tick, but one may be stuck in a DNS
+    // lookup or a handshake: wait a little, then leave it to finish on its
+    // own.
+    let end = Instant::now() + Duration::from_secs(1);
+    while Instant::now() < end && threads.iter().any(|t| !t.is_finished()) {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let mut all = true;
+    for t in threads {
+        if t.is_finished() {
+            let _ = t.join();
+        } else {
+            all = false;
         }
     }
+    sent && all
 }
 
 type Ws = WebSocket<MaybeTlsStream<TcpStream>>;

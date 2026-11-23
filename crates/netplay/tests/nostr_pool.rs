@@ -114,7 +114,44 @@ fn pool_survives_a_dead_relay() {
     let t = Instant::now();
     pool.shutdown();
     sender.shutdown();
-    assert!(t.elapsed() < Duration::from_secs(5), "shutdown does not wait on the dead relays: {:?}", t.elapsed());
+    assert!(t.elapsed() < Duration::from_millis(100), "shutdown does not wait on the dead relays: {:?}", t.elapsed());
+    drop(silent);
+}
+
+#[test]
+fn shutdown_returns_at_once_and_still_sends() {
+    let r = FakeRelay::start();
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let silent_url = format!("ws://127.0.0.1:{}", silent.local_addr().unwrap().port());
+    let pool = Pool::connect(&[r.url(), silent_url.clone()]);
+    assert!(wait(10, || pool.connected() == 1));
+    let k = Keys::generate();
+    let last = presence(&k, "said on the way out");
+    pool.publish(&last);
+    let t = Instant::now();
+    let closing = pool.shutdown();
+    assert!(t.elapsed() < Duration::from_millis(100), "shutdown blocks: {:?}", t.elapsed());
+    assert!(wait(5, || r.received().contains(&last)), "what was queued is still sent");
+    // The relay thread stuck on the silent relay's handshake is left to
+    // finish on its own: waiting is bounded.
+    let t = Instant::now();
+    let _ = closing.wait(Duration::from_millis(300));
+    assert!(t.elapsed() < Duration::from_millis(600), "{:?}", t.elapsed());
+
+    // Dropping does not block either.
+    let pool = Pool::connect(&[silent_url]);
+    std::thread::sleep(Duration::from_millis(50));
+    let t = Instant::now();
+    drop(pool);
+    assert!(t.elapsed() < Duration::from_millis(100), "drop blocks: {:?}", t.elapsed());
+
+    // With nothing in the way, waiting reports everything sent and stopped.
+    let pool = Pool::connect(&[r.url()]);
+    assert!(wait(10, || pool.connected() == 1));
+    let bye = presence(&Keys::generate(), "bye");
+    pool.publish(&bye);
+    assert!(pool.shutdown().wait(Duration::from_secs(5)), "sent and stopped");
+    assert!(r.received().contains(&bye));
     drop(silent);
 }
 

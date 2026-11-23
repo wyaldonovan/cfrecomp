@@ -11,4 +11,4 @@ pub mod pool;
 
 pub use event::{Event, Keys, MAX_EVENT_BYTES};
 pub use lobby::{LobbyNet, Note, Player, Signal, Status};
-pub use pool::{Pool, RELAYS};
+pub use pool::{Closing, Pool, RELAYS};

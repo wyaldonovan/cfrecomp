@@ -523,6 +523,36 @@ fn hostile_names_are_cleaned() {
     attacker.shutdown();
 }
 
+#[test]
+fn shutdown_does_not_block_and_still_says_gone() {
+    let r = FakeRelay::start();
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let silent_url = format!("ws://127.0.0.1:{}", silent.local_addr().unwrap().port());
+    let t = t0();
+    let mut a = LobbyNet::new(Keys::generate(), BUILD.into(), Pool::connect(&[r.url(), silent_url]));
+    a.set_name("Alice").unwrap();
+    let ak = a.public_key();
+    pump(&mut [&mut a], t, |ls, _| ls[0].relays_connected() == 1);
+    let said = |r: &FakeRelay, status: &str| {
+        r.received().iter().any(|e| e.kind == 30078 && e.pubkey == ak && serde_json::from_str::<serde_json::Value>(&e.content).unwrap()["status"] == status)
+    };
+    let end = Instant::now() + Duration::from_secs(10);
+    while !said(&r, "available") {
+        assert!(Instant::now() < end, "presence never sent");
+        a.tick(t);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let started = Instant::now();
+    a.shutdown();
+    assert!(started.elapsed() < Duration::from_millis(100), "shutdown blocks the game: {:?}", started.elapsed());
+    let end = Instant::now() + Duration::from_secs(5);
+    while !said(&r, "gone") {
+        assert!(Instant::now() < end, "gone never sent");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    drop(silent);
+}
+
 /// A small deterministic generator for the fuzz test.
 struct Rng(u64);
 impl Rng {

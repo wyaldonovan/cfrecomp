@@ -16,7 +16,7 @@
 //!   challenges keep the one from the lower public key; one challenge per
 //!   sender per 10 s is looked at, the rest ignored.
 
-use super::{nip44, Event, Keys, Pool};
+use super::{nip44, Closing, Event, Keys, Pool};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -401,10 +401,13 @@ impl LobbyNet {
         self.left = true;
     }
 
-    /// Leaves, then sends what is queued (a second at most) and stops the
-    /// relay threads.
-    pub fn shutdown(mut self) {
+    /// Leaves and returns at once: what is queued (the `gone` too) is sent
+    /// in the background, a second at most, and the relay threads stopped.
+    /// A caller about to exit the process can `wait` on the result so the
+    /// `gone` gets out.
+    pub fn shutdown(mut self) -> Closing {
         self.leave();
+        self.pool.shutdown()
     }
 
     /// Relays connected now; 0 means the lobby cannot be reached.
