@@ -1,0 +1,112 @@
+CLAY FIGHTER: SCULPTOR'S CUT - PC VERSION WITH ONLINE PLAY
+==========================================================
+
+This runs Clay Fighter: Sculptor's Cut (Nintendo 64, USA) on Windows, at
+high resolution, with online play against a friend.
+
+The game itself is NOT included. You need your own copy of the ROM file:
+
+    Clay Fighter - Sculptor's Cut (USA)   (.z64, .v64 or .n64)
+
+Online, both players need the same ROM dump and this same download.
+
+
+GETTING STARTED
+---------------
+
+1. Unzip this folder anywhere (for example your Desktop or Documents).
+   Keep cfgame.exe in its folder: it saves its settings next to itself.
+
+2. Double-click cfgame.exe.
+
+   If Windows says "Windows protected your PC", click "More info", then
+   "Run anyway". This happens because the program is not signed.
+
+3. The first time, the game asks for your ROM file. Pick it. It then
+   prepares the game for your PC, which takes a few seconds, and starts.
+
+Windows 10 or 11, 64-bit, with a graphics card from the last ten years.
+Nothing else to install.
+
+
+CONTROLS
+--------
+
+Keyboard (player 1):
+    Move              Arrow keys or W A S D
+    Punches           J  U  I      (weak, medium, strong)
+    Kicks             K  L  O      (weak, medium, strong)
+    Start             Enter
+    Z / L / R         Space / Q / E
+    Menu              Esc
+
+An Xbox-style controller works too (plug it in before or after starting).
+Change any of this under Esc > Controls.
+
+All the secret fighters are available from the start: at character
+select, move to a "?" box and press R to cycle through them.
+
+The black bars beside the picture show every move of both fighters during
+a fight (Esc > Game to turn that off).
+
+
+PLAYING ONLINE
+--------------
+
+One player hosts, the other joins. No account and no server: the two
+games connect straight to each other.
+
+Host:
+  1. Esc > Online > Host a match.
+  2. A code appears. Click Copy and send it to your friend (Discord, text...).
+  3. Wait. The match starts by itself when your friend joins.
+
+Join:
+  1. Esc > Online, paste the code into the box, click Join.
+
+If Windows Firewall asks whether cfgame may use the network, click
+"Allow" (tick "Private networks" and, if you play over the internet from
+a public network, "Public networks").
+
+Both games restart from the beginning. The host is player 1 and picks the
+mode and menus (choose VS mode). Each player uses their own Player 1
+controls.
+
+During an online match:
+  - Nobody can pause. The Esc menu does not stop the game; your
+    controller does nothing while it is open.
+  - After each fight you are back at character select: pick again for a
+    rematch.
+  - If someone leaves or the connection drops, both get a Rematch button,
+    which reconnects with the same code.
+
+If it does not connect:
+  - The joiner's game shows a REPLY CODE. Send it to the host; the host
+    pastes it into the reply box on their screen and clicks Use. Most
+    connections that fail otherwise work this way.
+  - Still nothing: you are both behind strict routers. The host can
+    forward the UDP port named in the message in their router's settings,
+    or you can play over a shared virtual network (any LAN-over-internet
+    tool) using the same steps.
+  - "The other player has a different version" means you are not running
+    the same download: both use the same zip.
+  - "The other player has a different ROM" means your ROM files differ.
+
+If the two games ever stop matching (very rare), the match stops and a
+file named desync-....txt is saved next to cfgame.exe. Send it to whoever
+gave you this game.
+
+Input delay is chosen from your connection automatically (Esc > Online
+to set it yourself).
+
+
+FILES
+-----
+
+cfgame.exe                  the game
+cfgame.toml                 your settings (created on first run)
+LICENSE.txt                 the licence of this program (MIT)
+THIRD-PARTY-LICENSES.txt    licences of the libraries and fonts it uses
+
+Clay Fighter is a trademark of its owners. This program contains no part
+of the game; it runs the copy you own.

@@ -1,0 +1,4 @@
+# Link the C runtime into the executable, so the game runs on a PC without
+# the Visual C++ runtime installed (the player package is one .exe).
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

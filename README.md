@@ -159,3 +159,14 @@ runs give the same state), exact idle-loop skipping, the recompiled and
 interpreted engines agreeing, verify mode, start-up discovery, speed, the
 scripted sessions through every part of the game, sharp text coverage, and
 the milestone checks. They fail without `CF_ROM`.
+
+## Player package
+
+`python tools/package.py` builds the release game and writes
+`out/package/ClayFighter-<build>/` and its zip: `cfgame.exe` (one file, the
+C runtime linked in, no console window), the player read-me
+(`dist/README.txt`), this project's licence, and `THIRD-PARTY-LICENSES.txt`
+with the licence of every library compiled in and every embedded font.
+Nothing from the ROM is in it; each player points it at their own. Both
+online players must run the same zip (the handshake compares build IDs, so
+build from a committed tree).

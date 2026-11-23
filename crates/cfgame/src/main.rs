@@ -20,6 +20,9 @@
 //! Engines: the recompiler by default; `--interpret` runs the reference
 //! interpreter, `--verify` checks every recompiled block against it.
 
+// Double-clicked, a release build opens only its window, no console.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 use cfgame::script::Script;
 use cfgame::{png, wav, window};
 use n64rom::Rom;
@@ -149,7 +152,22 @@ fn pads_for(a: &Args, frame: u64) -> [PadState; 4] {
     pads
 }
 
+/// A release build has no console of its own: started from a terminal, it
+/// writes there all the same.
+fn attach_console() {
+    #[cfg(all(windows, not(debug_assertions)))]
+    {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn AttachConsole(process: u32) -> i32;
+        }
+        // SAFETY: a plain Win32 call; u32::MAX means the parent's console.
+        unsafe { AttachConsole(u32::MAX) };
+    }
+}
+
 fn main() -> ExitCode {
+    attach_console();
     let args = match parse_args() {
         Ok(a) => a,
         Err(e) => {
