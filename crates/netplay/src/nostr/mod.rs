@@ -6,5 +6,7 @@ pub mod event;
 #[cfg(any(test, feature = "fake-relay"))]
 pub mod fake_relay;
 pub mod nip44;
+pub mod pool;
 
-pub use event::{Event, Keys};
+pub use event::{Event, Keys, MAX_EVENT_BYTES};
+pub use pool::{Pool, RELAYS};
