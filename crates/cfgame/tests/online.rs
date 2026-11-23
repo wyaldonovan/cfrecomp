@@ -163,3 +163,88 @@ fn a_desync_is_caught_and_reported() {
         }
     }
 }
+
+/// Two whole games meet in the Players list (a fake relay on loopback):
+/// one challenges, the other accepts, and they connect by themselves and
+/// play the scripted match into the fight over rollback, agreeing at every
+/// confirmed frame; the challenger is player 1.
+#[test]
+#[ignore]
+fn two_games_meet_in_the_lobby_and_play() {
+    use cfgame::lobby::{Hosted, Joiner, Lobby};
+    use netplay::nostr::{fake_relay::FakeRelay, Keys, LobbyNet, Pool, Status};
+    let script = Script::parse(include_str!("scripts/vs_match.txt")).unwrap();
+    let relay = FakeRelay::start();
+    let lobby = |name: &str| {
+        let mut l = Lobby::new(
+            netplay::Hello { protocol: netplay::PROTOCOL, build: "test".into(), rom: rom().identity(), key: 0 },
+            Some(2),
+            std::env::temp_dir(),
+        );
+        l.set_preparers(
+            || {
+                let s = netplay::bind_any().map_err(|e| e.to_string())?;
+                let here = std::net::SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, s.local_addr().map_err(|e| e.to_string())?.port());
+                Ok(Hosted { socket: s, code: netplay::JoinCode { public: here, lan: here, key: netplay::random_key() }, note: None, mapping: None })
+            },
+            |key| {
+                let s = netplay::bind_any().map_err(|e| e.to_string())?;
+                let here = std::net::SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, s.local_addr().map_err(|e| e.to_string())?.port());
+                Ok(Joiner { socket: s, reply: Some(netplay::JoinCode { public: here, lan: here, key }) })
+            },
+        );
+        l.rom_ok(rom().is_known_good());
+        let mut net = LobbyNet::new(Keys::generate(), "test-build".into(), Pool::connect(&[relay.url()]));
+        net.set_name(name).unwrap();
+        l.enter_lobby(net).unwrap();
+        l
+    };
+    let (mut a, mut b) = (lobby("Alice"), lobby("Bob"));
+    let end = Instant::now() + Duration::from_secs(15);
+    while !a.players().iter().any(|p| p.name == "Bob" && p.status == Status::Available) {
+        a.poll();
+        b.poll();
+        assert!(Instant::now() < end, "never listed");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let bob = a.players().into_iter().find(|p| p.name == "Bob").unwrap().key;
+    a.challenge(&bob).unwrap();
+    while b.incoming().is_empty() {
+        a.poll();
+        b.poll();
+        assert!(Instant::now() < end, "no challenge");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let id = b.incoming()[0].0.clone();
+    b.accept(&id).unwrap();
+    let (mut ra, mut rb) = (None, None);
+    while ra.is_none() || rb.is_none() {
+        ra = ra.or(a.poll());
+        rb = rb.or(b.poll());
+        assert!(Instant::now() < end, "no session");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!((ra, rb), (Some(Role::Host), Some(Role::Join)), "challenger player 1, challenged player 2");
+    let (mut am, mut aj) = boot();
+    let (mut bm, mut bj) = boot();
+    a.session().unwrap().trace = Some(Default::default());
+    b.session().unwrap().trace = Some(Default::default());
+    let goal = 2760;
+    let started = Instant::now();
+    while am.frame < goal || bm.frame < goal {
+        for (l, m, j, p) in [(&mut a, &mut am, &mut aj, 0usize), (&mut b, &mut bm, &mut bj, 1)] {
+            l.poll();
+            let local: NetPad = script.pads(m.frame)[p].into();
+            let t = l.session().expect("still playing").tick(local, m, j);
+            assert!(t.ended.is_none(), "ended: {:?}", t.ended);
+        }
+        assert!(started.elapsed() < Duration::from_secs(500), "too slow");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let (ta, tb) = (a.session().unwrap().trace.clone().unwrap(), b.session().unwrap().trace.clone().unwrap());
+    for f in (100..goal - 30).step_by(10) {
+        assert!(ta.contains_key(&f) && tb.contains_key(&f), "frame {f} not run on both");
+        assert_eq!(ta.get(&f), tb.get(&f), "frame {f} differs");
+    }
+    assert!(cfgame::online::fighting(&am), "the match reached the fight");
+}

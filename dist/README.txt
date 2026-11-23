@@ -50,11 +50,26 @@ The black bars beside the picture show every move of both fighters during
 a fight (Esc > Game to turn that off).
 
 
-PLAYING ONLINE
---------------
+PLAYING ONLINE: THE PLAYER LIST
+-------------------------------
 
-One player hosts, the other joins. No account and no server: the two
-games connect straight to each other.
+Esc > Online shows everyone online right now (with the same download).
+Choose a name the first time. Click Challenge next to a player; they get a
+notice at the top of their screen and answer on their Online page. When
+they accept, the two games connect by themselves and restart for the
+match. Whoever challenges is player 1 (left side); whoever is challenged
+is player 2 (right side). Each of you uses your own controls.
+
+Only names are public. Your internet address is sent, encrypted, only to
+the player you play. "Hide" removes a player from your list for good.
+The player list needs the standard USA ROM dump.
+
+
+PLAYING ONLINE WITH A CODE
+--------------------------
+
+Under "Play a friend with a code": one player hosts, the other joins.
+No account and no server: the two games connect straight to each other.
 
 Host:
   1. Esc > Online > Host a match.
