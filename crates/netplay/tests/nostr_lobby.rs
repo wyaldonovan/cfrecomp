@@ -175,6 +175,33 @@ fn gone_removes_at_once() {
 }
 
 #[test]
+fn an_older_presence_after_gone_does_not_bring_them_back() {
+    let r = FakeRelay::start();
+    let t = t0();
+    let kb = Keys::generate();
+    let mut a = lobby(&r, "Alice");
+    let mut b = LobbyNet::new(kb.clone(), BUILD.into(), Pool::connect(&[r.url()]));
+    b.set_name("Bob").unwrap();
+    meet(&mut [&mut a, &mut b], t);
+    b.leave();
+    pump(&mut [&mut a, &mut b], t, |ls, _| !lists(ls[0], "Bob"));
+    let gone = r.received().into_iter().rfind(|e| e.kind == 30078 && e.pubkey == kb.public_hex()).unwrap();
+    // A slower relay hands over a presence b made before leaving.
+    let attacker = Pool::connect(&[r.url()]);
+    wait_for(10, || attacker.connected() == 1);
+    let older = Event::sign(&kb, 30078, presence_tags(BUILD, t + 121), r#"{"name":"Bob","status":"available"}"#.into(), gone.created_at - 1);
+    attacker.publish(&older);
+    attacker.publish(&presence_of(&Keys::generate(), "Sentinel", t));
+    pump(&mut [&mut a], t, |ls, _| lists(ls[0], "Sentinel"));
+    assert!(!lists(&a, "Bob"), "a presence older than the gone is ignored");
+    // Coming back (a newer presence) lists them again.
+    let newer = Event::sign(&kb, 30078, presence_tags(BUILD, t + 122), r#"{"name":"Bob","status":"available"}"#.into(), gone.created_at + 1);
+    attacker.publish(&newer);
+    pump(&mut [&mut a], t, |ls, _| lists(ls[0], "Bob"));
+    attacker.shutdown();
+}
+
+#[test]
 fn challenge_accept_and_codes_pass_encrypted() {
     let r = FakeRelay::start();
     let t = t0();

@@ -265,6 +265,10 @@ pub struct LobbyNet {
     conv: HashMap<String, [u8; 32]>,
     /// Players we challenged or whose challenge we accepted, latest last.
     contacts: VecDeque<String>,
+    /// Who said `gone`: its created_at, and when we heard it (kept
+    /// MAX_AHEAD, at most MAX_KNOWN): an older presence from a slower
+    /// relay does not list them again.
+    gone: HashMap<String, (u64, u64)>,
     notes: Vec<Note>,
     work: Work,
 }
@@ -296,6 +300,7 @@ impl LobbyNet {
             refused: HashMap::new(),
             conv: HashMap::new(),
             contacts: VecDeque::new(),
+            gone: HashMap::new(),
             notes: Vec::new(),
             work: Work::default(),
         }
@@ -560,6 +565,7 @@ impl LobbyNet {
         }
         self.last_challenge.retain(|_, at| now < *at + CHALLENGE_GAP);
         self.refused.retain(|_, at| now < *at + REFUSE_GAP);
+        self.gone.retain(|_, (_, at)| now < *at + MAX_AHEAD);
         self.budget.retain(|_, (tokens, at)| *tokens + now.saturating_sub(*at) * SIGNAL_BURST < SIGNAL_BURST * SIGNAL_WINDOW);
         std::mem::take(&mut self.notes)
     }
@@ -663,6 +669,9 @@ impl LobbyNet {
         if self.players.get(&e.pubkey).is_some_and(|s| s.created_at > e.created_at) {
             return; // an older presence than the one we have
         }
+        if self.gone.get(&e.pubkey).is_some_and(|(c, _)| e.created_at <= *c) {
+            return; // made before they said gone
+        }
         if e.content.len() > PRESENCE_MAX {
             return; // not one of ours: never parsed
         }
@@ -673,6 +682,9 @@ impl LobbyNet {
         let Ok(Value::Object(c)) = serde_json::from_str::<Value>(&e.content) else { return };
         let Some(status) = c.get("status").and_then(Value::as_str) else { return };
         if status == "gone" {
+            if self.gone.len() < MAX_KNOWN || self.gone.contains_key(&e.pubkey) {
+                self.gone.insert(e.pubkey.clone(), (e.created_at, self.now));
+            }
             if self.players.contains_key(&e.pubkey) {
                 self.forget(&e.pubkey, true);
             }
