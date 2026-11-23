@@ -98,6 +98,18 @@ pub fn handle(
     exec: &mut dyn Executor,
     check_every: i32,
 ) -> Option<FrameOut> {
+    handle_with(requests, m, exec, check_every, &mut |_, _| {})
+}
+
+/// `handle`, calling `after` with the machine and the inputs after every
+/// frame it runs (re-simulated ones too).
+pub fn handle_with(
+    requests: Vec<GgrsRequest<GgrsConfig>>,
+    m: &mut Machine,
+    exec: &mut dyn Executor,
+    check_every: i32,
+    after: &mut dyn FnMut(&Machine, [NetPad; 2]),
+) -> Option<FrameOut> {
     let mut out = None;
     for r in requests {
         match r {
@@ -113,8 +125,218 @@ pub fn handle(
             GgrsRequest::AdvanceFrame { inputs } => {
                 let pads = [inputs[0].0, inputs.get(1).map(|i| i.0).unwrap_or_default()];
                 out = Some(step(m, exec, pads));
+                after(m, pads);
             }
         }
     }
     out
+}
+
+/// Which side of the session this machine is: the host is player 1.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Role {
+    Host,
+    Join,
+}
+
+impl Role {
+    /// This machine's player number (0 or 1).
+    pub fn player(self) -> usize {
+        match self {
+            Role::Host => 0,
+            Role::Join => 1,
+        }
+    }
+}
+
+/// Why a session ended.
+#[derive(Debug, Clone, PartialEq)]
+pub enum End {
+    /// This player chose to leave.
+    Quit,
+    /// The other player left.
+    Left,
+    /// Nothing heard from the other player for a while.
+    Dropped,
+    /// The two games drifted apart at `frame`; the report, if it could be
+    /// written, is at `report`.
+    Desync { frame: i32, report: Option<std::path::PathBuf> },
+}
+
+impl End {
+    /// What the end screen says.
+    pub fn message(&self) -> String {
+        match self {
+            End::Quit => "You left the match.".into(),
+            End::Left => "The other player left the match.".into(),
+            End::Dropped => "The connection to the other player was lost.".into(),
+            End::Desync { frame, report } => {
+                let mut m = format!("The two games stopped matching at frame {frame}, so the match was stopped.");
+                if let Some(p) = report {
+                    m.push_str(&format!(" A report for the developers was saved to {}.", p.display()));
+                }
+                m
+            }
+        }
+    }
+}
+
+/// What one tick of a session did.
+pub struct Tick {
+    /// The frame to show and hear, if one was run.
+    pub out: Option<FrameOut>,
+    pub ended: Option<End>,
+}
+
+/// Inputs kept for a desync report.
+const LOG_FRAMES: usize = 600;
+
+/// A running online session: the GGRS session and what the game needs from
+/// it each frame.
+pub struct Session {
+    p2p: ggrs::P2PSession<GgrsConfig>,
+    role: Role,
+    bye: Option<netplay::ByeHandle>,
+    left: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    skip: u32,
+    log: std::collections::VecDeque<(u64, [NetPad; 2])>,
+    report_dir: std::path::PathBuf,
+    ping: Option<u32>,
+    /// When set, the checksum after every frame run, by frame (for tests).
+    pub trace: Option<std::collections::BTreeMap<u64, u128>>,
+}
+
+impl Session {
+    /// A session over `socket` with the other player at `peer`.
+    pub fn new<S: ggrs::NonBlockingSocket<std::net::SocketAddr> + 'static>(
+        socket: S,
+        peer: std::net::SocketAddr,
+        role: Role,
+        input_delay: usize,
+        report_dir: std::path::PathBuf,
+    ) -> Result<Session, String> {
+        let me = role.player();
+        let mut b = ggrs::SessionBuilder::<GgrsConfig>::new()
+            .with_num_players(2)
+            .map_err(|e| e.to_string())?
+            .with_input_delay(input_delay)
+            .with_max_prediction_window(8)
+            .with_desync_detection_mode(ggrs::DesyncDetection::On { interval: CHECK_EVERY as u32 });
+        for p in 0..2 {
+            let kind = if p == me { ggrs::PlayerType::Local } else { ggrs::PlayerType::Remote(peer) };
+            b = b.add_player(kind, p).map_err(|e| e.to_string())?;
+        }
+        let p2p = b.start_p2p_session(socket).map_err(|e| e.to_string())?;
+        Ok(Session {
+            p2p,
+            role,
+            bye: None,
+            left: Default::default(),
+            skip: 0,
+            log: Default::default(),
+            report_dir,
+            ping: None,
+            trace: None,
+        })
+    }
+
+    /// A session over a connected link (Bye and leaving work through it).
+    pub fn from_link(link: netplay::Link, role: Role, input_delay: usize, report_dir: std::path::PathBuf) -> Result<Session, String> {
+        let (peer, bye, left, ping) = (link.peer(), link.bye_handle().ok(), link.left_flag(), link.ping_ms());
+        let mut s = Session::new(link, peer, role, input_delay, report_dir)?;
+        s.bye = bye;
+        s.left = left;
+        s.ping = ping;
+        Ok(s)
+    }
+
+    pub fn role(&self) -> Role {
+        self.role
+    }
+
+    /// The round trip to the other player, in milliseconds.
+    pub fn ping_ms(&self) -> Option<u32> {
+        let remote = 1 - self.role.player();
+        self.p2p.network_stats(remote).ok().map(|s| s.ping as u32).filter(|p| *p > 0).or(self.ping)
+    }
+
+    /// Still connecting the GGRS layer (the first second or so).
+    pub fn synchronizing(&self) -> bool {
+        self.p2p.current_state() != ggrs::SessionState::Running
+    }
+
+    /// Tells the other player this one is leaving.
+    pub fn leave(&mut self) {
+        if let Some(b) = &self.bye {
+            b.say_bye();
+        }
+    }
+
+    /// One frame's work: network, events, this player's input, and the
+    /// frames GGRS asks for. Call once per display frame.
+    pub fn tick(&mut self, local: NetPad, m: &mut Machine, exec: &mut dyn Executor) -> Tick {
+        self.p2p.poll_remote_clients();
+        let mut ended = None;
+        let events: Vec<_> = self.p2p.events().collect();
+        for e in events {
+            match e {
+                ggrs::GgrsEvent::Disconnected { .. } => ended = ended.or(Some(End::Dropped)),
+                ggrs::GgrsEvent::DesyncDetected { frame, local_checksum, remote_checksum, .. } => {
+                    let report = self.write_report(frame, local_checksum, remote_checksum);
+                    ended = Some(End::Desync { frame, report });
+                }
+                ggrs::GgrsEvent::WaitRecommendation { skip_frames } => self.skip += skip_frames,
+                _ => {}
+            }
+        }
+        if self.left.load(std::sync::atomic::Ordering::Relaxed) {
+            ended = ended.or(Some(End::Left));
+        }
+        if ended.is_some() || self.synchronizing() {
+            return Tick { out: None, ended };
+        }
+        if self.skip > 0 {
+            self.skip -= 1;
+            return Tick { out: None, ended: None };
+        }
+        if self.p2p.add_local_input(self.role.player(), local).is_err() {
+            return Tick { out: None, ended: None };
+        }
+        let requests = match self.p2p.advance_frame() {
+            Ok(r) => r,
+            Err(ggrs::GgrsError::PredictionThreshold) => return Tick { out: None, ended: None },
+            Err(_) => return Tick { out: None, ended: Some(End::Dropped) },
+        };
+        let (log, trace) = (&mut self.log, &mut self.trace);
+        let out = handle_with(requests, m, exec, CHECK_EVERY, &mut |m, pads| {
+            let f = m.frame;
+            while log.back().is_some_and(|(g, _)| *g >= f) {
+                log.pop_back();
+            }
+            log.push_back((f, pads));
+            if log.len() > LOG_FRAMES {
+                log.pop_front();
+            }
+            if let Some(t) = trace.as_mut() {
+                t.insert(f, checksum(m));
+            }
+        });
+        Tick { out, ended: None }
+    }
+
+    /// Writes `desync-<seconds>.txt` in the report folder: the frame, both
+    /// checksums, this side's role and the last inputs.
+    fn write_report(&self, frame: i32, local: u128, remote: u128) -> Option<std::path::PathBuf> {
+        let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        let path = self.report_dir.join(format!("desync-{secs}-{}.txt", self.role.player() + 1));
+        let mut t = format!(
+            "Clay Fighter online desync report\nbuild {}\nrole {:?}\nframe {frame}\nlocal checksum  {local:032x}\nremote checksum {remote:032x}\n\nframe: p1 buttons x y | p2 buttons x y\n",
+            env!("CARGO_PKG_VERSION"),
+            self.role
+        );
+        for (f, p) in &self.log {
+            t.push_str(&format!("{f}: {:04x} {} {} | {:04x} {} {}\n", p[0].buttons, p[0].x, p[0].y, p[1].buttons, p[1].x, p[1].y));
+        }
+        std::fs::write(&path, t).ok().map(|_| path)
+    }
 }

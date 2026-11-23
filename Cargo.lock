@@ -555,6 +555,7 @@ dependencies = [
  "n64rom",
  "n64rt",
  "n64types",
+ "netplay",
  "pollster",
  "render",
  "rfd",
