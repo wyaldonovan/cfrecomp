@@ -508,15 +508,115 @@ fn late_accept_after_timeout_is_refused() {
     let notes = settle(&mut [&mut a, &mut b], t1 + 31, 300);
     assert!(!notes[1].iter().any(|n| matches!(n, Note::HostCode { .. })));
 
-    // An accept for a challenge the challenger gave up on (or never made)
-    // is answered with a cancel, so the other side does not wait on it.
-    let n = r.received().len();
-    b.send(&a.public_key(), Signal::Accept { id: "never-made".into() });
+    // The late accept above was answered with a cancel (an id of ours that
+    // ended), so the other side does not wait on it...
     let (ak, bk) = (a.public_key(), b.public_key());
-    let notes = pump(&mut [&mut a, &mut b], t1 + 31, |_, _| {
-        r.received()[n..].iter().any(|e| e.kind == 21078 && e.pubkey == ak && e.tag("p") == Some(bk.as_str()))
-    });
+    let to_b = |r: &FakeRelay, from: usize| r.received()[from..].iter().filter(|e| e.kind == 21078 && e.pubkey == ak && e.tag("p") == Some(bk.as_str())).count();
+    let n = r.received().len();
+    // ...but an accept for a challenge never made is not answered at all:
+    // answering strangers' made-up ids would let them make us sign and
+    // send on demand.
+    b.send(&a.public_key(), Signal::Accept { id: "never-made".into() });
+    let notes = settle(&mut [&mut a, &mut b], t1 + 31, 400);
+    assert_eq!(to_b(&r, n), 0, "no answer to an id that was never ours");
     assert!(!notes[0].iter().any(|n| matches!(n, Note::Accepted { .. })));
+}
+
+/// A presence for `k` on BUILD, available, made at `t`.
+fn presence_of(k: &Keys, name: &str, t: u64) -> Event {
+    let content = serde_json::json!({"name": name, "status": "available"}).to_string();
+    Event::sign(k, 30078, presence_tags(BUILD, t + 120), content, t)
+}
+
+fn wait_for(secs: u64, mut f: impl FnMut() -> bool) {
+    let end = Instant::now() + Duration::from_secs(secs);
+    while !f() {
+        assert!(Instant::now() < end, "timed out");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn a_flood_of_signals_costs_little_and_is_not_answered() {
+    let r = FakeRelay::start();
+    let t = t0();
+    let mut a = lobby(&r, "Alice");
+    let ak = a.public_key();
+    let attacker = Pool::connect(&[r.url()]);
+    wait_for(10, || attacker.connected() == 1);
+    let k = Keys::generate();
+    attacker.publish(&presence_of(&k, "Mallory", t));
+    pump(&mut [&mut a], t, |ls, _| lists(ls[0], "Mallory"));
+    let before = a.work();
+    let n = r.received().len();
+    let mut ids = Vec::new();
+    for i in 0..300 {
+        let plain = serde_json::to_string(&Signal::Accept { id: format!("forged-{i:03}") }).unwrap();
+        let e = Event::sign(&k, 21078, vec![vec!["p".into(), ak.clone()]], nip44::encrypt(&k, &ak, &plain).unwrap(), t);
+        ids.push(e.id.clone());
+        attacker.publish(&e);
+    }
+    wait_for(20, || {
+        let got = r.received();
+        ids.iter().all(|id| got.iter().any(|e| e.id == *id))
+    });
+    // Every forged signal reaches a's pool; tick until they are all taken in.
+    let mut slowest = Duration::ZERO;
+    let end = Instant::now() + Duration::from_millis(1500);
+    while Instant::now() < end {
+        let s = Instant::now();
+        assert!(a.tick(t).is_empty());
+        slowest = slowest.max(s.elapsed());
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    eprintln!("slowest tick under the flood: {slowest:?}");
+    let w = a.work();
+    let answers = r.received()[n..].iter().filter(|e| e.pubkey == ak && e.kind == 21078).count();
+    assert_eq!(answers, 0, "a made-up accept is never answered");
+    assert!(w.events - before.events >= 300, "every signal was looked at: {w:?}");
+    assert!(w.decrypts - before.decrypts <= 6, "at most 6 signals per sender per 10 s are opened: {w:?}");
+    assert!(w.conversation_keys - before.conversation_keys <= 1, "one ECDH per peer, kept: {w:?}");
+    assert_eq!(w.signed, before.signed, "nothing signed for them: {w:?}");
+    assert!(slowest < Duration::from_millis(50), "slowest tick {slowest:?}");
+
+    // Ten seconds on, the sender is heard again (a real challenge works).
+    let mut b = LobbyNet::new(k.clone(), BUILD.into(), Pool::connect(&[r.url()]));
+    b.set_name("Mallory").unwrap();
+    meet(&mut [&mut a, &mut b], t + 11);
+    let id = b.challenge(&ak).unwrap();
+    pump(&mut [&mut a, &mut b], t + 11, |_, n| challenged(&n[0]).iter().any(|(i, _)| *i == id));
+    attacker.shutdown();
+}
+
+#[test]
+fn at_most_64_events_are_taken_in_per_tick() {
+    let r = FakeRelay::start();
+    let t = t0();
+    let attacker = Pool::connect(&[r.url()]);
+    let keys: Vec<Keys> = (0..200).map(|_| Keys::generate()).collect();
+    for (i, k) in keys.iter().enumerate() {
+        attacker.publish(&presence_of(k, &format!("p{i:03}"), t));
+    }
+    wait_for(20, || r.events().len() == 200);
+    let mut a = lobby(&r, "Alice");
+    a.tick(t); // subscribes: the 200 stored presences come back
+    wait_for(10, || a.relays_connected() == 1);
+    std::thread::sleep(Duration::from_millis(1000));
+    let before = a.work().events;
+    a.tick(t);
+    let first = a.players().len();
+    assert!(a.work().events - before <= 64, "{:?}", a.work());
+    assert!((1..=64).contains(&first), "one tick took in {first}");
+    // The rest wait for later ticks, none lost.
+    let mut ticks = 1;
+    while a.players().len() < 200 {
+        assert!(ticks < 20, "only {} listed", a.players().len());
+        let n = a.players().len();
+        a.tick(t);
+        assert!(a.players().len() - n <= 64);
+        ticks += 1;
+    }
+    attacker.shutdown();
 }
 
 #[test]

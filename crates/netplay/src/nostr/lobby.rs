@@ -10,7 +10,13 @@
 //! - Signals: kind 21078, tag `p` = the recipient, content NIP-44 v2
 //!   encrypted JSON `{"type":..,"id":..}`. Ignored when made more than 60 s
 //!   ago (by the local clock), from a hidden or unlisted player, or about a
-//!   challenge the two do not share.
+//!   challenge the two do not share. At most 6 signals per sender per 10 s
+//!   are opened (decrypted), the rest dropped unread; an accept is answered
+//!   (with a cancel) only for a challenge of ours that ended lately, at
+//!   most once per sender per 30 s, never for an id we did not make.
+//! - Each tick takes in at most 64 events; the rest wait in the pool's
+//!   bounded inbox (oldest dropped) for later ticks, so one frame never
+//!   does unbounded work whatever strangers send.
 //! - A challenge lapses after 30 s; while one is pending (either way) or
 //!   the status is not Available, another is answered busy; crossed
 //!   challenges keep the one from the lower public key; one challenge per
@@ -19,7 +25,7 @@
 use super::{nip44, Closing, Event, Keys, Pool};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 /// The presence `d` tag: this game's lobby.
 pub const LOBBY_D: &str = "clayfighter-sc-lobby";
@@ -48,6 +54,18 @@ const MAX_CODE: usize = 4096;
 /// the codes pass within seconds, and the game gives up connecting after
 /// 30 s.
 pub const ACTIVE_FOR: u64 = 60;
+/// Signals opened per sender: a burst of this many, refilled at this many
+/// per SIGNAL_WINDOW seconds (a token bucket, checked before decrypting).
+const SIGNAL_BURST: u64 = 6;
+const SIGNAL_WINDOW: u64 = 10;
+/// Events taken in per tick at most.
+const EVENTS_PER_TICK: usize = 64;
+/// Our own challenges that ended, remembered for refusing a late accept.
+const ENDED_MAX: usize = 32;
+/// One refusal per sender per this long.
+const REFUSE_GAP: u64 = 30;
+/// Conversation keys kept (one ECDH per peer).
+const CONV_MAX: usize = 256;
 const NAME_MAX: usize = 16;
 const NAME_MIN: usize = 3;
 
@@ -140,6 +158,23 @@ pub enum Note {
     ReplyCode { id: String, code: String },
 }
 
+/// What the lobby has done so far, counted: for tests that check the
+/// work strangers can cause stays bounded.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Work {
+    /// Events taken in from the relays.
+    pub events: u64,
+    /// Presence contents parsed.
+    pub presences_parsed: u64,
+    /// Signals decrypted (tried).
+    pub decrypts: u64,
+    /// Conversation keys worked out (an ECDH each).
+    pub conversation_keys: u64,
+    /// Events signed.
+    pub signed: u64,
+}
+
 struct Seen {
     player: Player,
     expires: u64,
@@ -214,7 +249,16 @@ pub struct LobbyNet {
     /// Accepted challenges: id → the other player's key, and when.
     active: HashMap<String, (String, u64)>,
     last_challenge: HashMap<String, u64>,
+    /// Per sender: signal tokens (in 1/SIGNAL_WINDOW units) and when counted.
+    budget: HashMap<String, (u64, u64)>,
+    /// Our challenges that ended lately: id and the player challenged.
+    ended: VecDeque<(String, String)>,
+    /// When each sender was last answered a refusal.
+    refused: HashMap<String, u64>,
+    /// Conversation keys by peer key.
+    conv: HashMap<String, [u8; 32]>,
     notes: Vec<Note>,
+    work: Work,
 }
 
 impl LobbyNet {
@@ -239,7 +283,12 @@ impl LobbyNet {
             outgoing: None,
             active: HashMap::new(),
             last_challenge: HashMap::new(),
+            budget: HashMap::new(),
+            ended: VecDeque::new(),
+            refused: HashMap::new(),
+            conv: HashMap::new(),
             notes: Vec::new(),
+            work: Work::default(),
         }
     }
 
@@ -346,7 +395,8 @@ impl LobbyNet {
     /// Withdraws our challenge `id`, before or after it was accepted.
     pub fn cancel(&mut self, id: &str) {
         if let Some(o) = self.outgoing.take_if(|o| o.id == id) {
-            self.send(&o.to, Signal::Cancel { id: o.id });
+            self.send(&o.to, Signal::Cancel { id: o.id.clone() });
+            self.ended(o);
         } else if let Some((to, _)) = self.active.remove(id) {
             self.send(&to, Signal::Cancel { id: id.to_string() });
         }
@@ -391,7 +441,11 @@ impl LobbyNet {
     /// Sends `s` to `to`, encrypted (the codes go this way).
     pub fn send(&mut self, to: &str, s: Signal) {
         let Ok(plain) = serde_json::to_string(&s) else { return };
-        let Ok(secret) = nip44::encrypt(&self.keys, to, &plain) else { return };
+        let Some(conv) = self.conversation(to) else { return };
+        let mut nonce = [0u8; 32];
+        getrandom::getrandom(&mut nonce).expect("the system's random numbers");
+        let Ok(secret) = nip44::encrypt_with(&conv, &plain, &nonce) else { return };
+        self.work.signed += 1;
         let e = Event::sign(&self.keys, SIGNAL_KIND, vec![vec!["p".into(), to.to_string()]], secret, self.now);
         self.pool.publish(&e);
     }
@@ -426,6 +480,11 @@ impl LobbyNet {
         self.pool.shutdown()
     }
 
+    #[doc(hidden)]
+    pub fn work(&self) -> Work {
+        self.work
+    }
+
     /// Relays connected now; 0 means the lobby cannot be reached.
     pub fn relays_connected(&self) -> usize {
         self.pool.connected()
@@ -445,7 +504,8 @@ impl LobbyNet {
         if !self.left && (self.presence_dirty || self.presence_sent.is_none_or(|t| now >= t + PRESENCE_REFRESH)) {
             self.publish_presence(self.status.as_str());
         }
-        for e in self.pool.poll() {
+        for e in self.pool.poll_max(EVENTS_PER_TICK) {
+            self.work.events += 1;
             if !self.left {
                 self.receive(e);
             }
@@ -462,7 +522,8 @@ impl LobbyNet {
         }
         if let Some(o) = self.outgoing.take_if(|o| now >= o.at + CHALLENGE_TIMEOUT) {
             self.send(&o.to, Signal::Cancel { id: o.id.clone() });
-            self.notes.push(Note::Declined { id: o.id, busy: false });
+            self.notes.push(Note::Declined { id: o.id.clone(), busy: false });
+            self.ended(o);
         }
         let over: Vec<String> = self.active.iter().filter(|(_, (_, at))| now >= *at + ACTIVE_FOR).map(|(id, _)| id.clone()).collect();
         for id in over {
@@ -470,7 +531,51 @@ impl LobbyNet {
             self.notes.push(Note::ChallengeGone { id });
         }
         self.last_challenge.retain(|_, at| now < *at + CHALLENGE_GAP);
+        self.refused.retain(|_, at| now < *at + REFUSE_GAP);
+        self.budget.retain(|_, (tokens, at)| *tokens + now.saturating_sub(*at) * SIGNAL_BURST < SIGNAL_BURST * SIGNAL_WINDOW);
         std::mem::take(&mut self.notes)
+    }
+
+    /// Remembers our challenge `o` as ended, for refusing a late accept.
+    fn ended(&mut self, o: Outgoing) {
+        if self.ended.len() >= ENDED_MAX {
+            self.ended.pop_front();
+        }
+        self.ended.push_back((o.id, o.to));
+    }
+
+    /// The conversation key with `key`, worked out once and kept.
+    fn conversation(&mut self, key: &str) -> Option<[u8; 32]> {
+        if let Some(c) = self.conv.get(key) {
+            return Some(*c);
+        }
+        self.work.conversation_keys += 1;
+        let c = nip44::conversation_key(&self.keys, key).ok()?;
+        if self.conv.len() >= CONV_MAX {
+            if let Some(k) = self.conv.keys().next().cloned() {
+                self.conv.remove(&k);
+            }
+        }
+        self.conv.insert(key.to_string(), c);
+        Some(c)
+    }
+
+    /// Takes one signal from `from` out of their budget; false when it is
+    /// spent (the signal is then dropped unread).
+    fn spend(&mut self, from: &str) -> bool {
+        const FULL: u64 = SIGNAL_BURST * SIGNAL_WINDOW;
+        let now = self.now;
+        if !self.budget.contains_key(from) {
+            self.budget.insert(from.to_string(), (FULL, now));
+        }
+        let Some(b) = self.budget.get_mut(from) else { return false };
+        b.0 = (b.0 + now.saturating_sub(b.1) * SIGNAL_BURST).min(FULL);
+        b.1 = now;
+        if b.0 < SIGNAL_WINDOW {
+            return false;
+        }
+        b.0 -= SIGNAL_WINDOW;
+        true
     }
 
     fn publish_presence(&mut self, status: &str) {
@@ -483,6 +588,7 @@ impl LobbyNet {
             vec!["t".into(), self.build.clone()],
             vec!["expiration".into(), (created + PRESENCE_TTL).to_string()],
         ];
+        self.work.signed += 1;
         self.pool.publish(&Event::sign(&self.keys, PRESENCE_KIND, tags, content, created));
         self.presence_sent = Some(self.now);
         self.presence_dirty = false;
@@ -500,7 +606,8 @@ impl LobbyNet {
             if !left {
                 self.send(&o.to, Signal::Cancel { id: o.id.clone() });
             }
-            self.notes.push(Note::Declined { id: o.id, busy: false });
+            self.notes.push(Note::Declined { id: o.id.clone(), busy: false });
+            self.ended(o);
         }
         let ids: Vec<String> = self.active.iter().filter(|(_, (k, _))| k == key).map(|(id, _)| id.clone()).collect();
         for id in ids {
@@ -528,6 +635,7 @@ impl LobbyNet {
         if self.players.get(&e.pubkey).is_some_and(|s| s.created_at > e.created_at) {
             return; // an older presence than the one we have
         }
+        self.work.presences_parsed += 1;
         let Ok(Value::Object(c)) = serde_json::from_str::<Value>(&e.content) else { return };
         let Some(status) = c.get("status").and_then(Value::as_str) else { return };
         if status == "gone" {
@@ -559,7 +667,12 @@ impl LobbyNet {
         if self.listed(&e.pubkey).is_none() {
             return; // not on this build, or gone
         }
-        let Ok(plain) = nip44::decrypt(&self.keys, &e.pubkey, &e.content) else { return };
+        if !self.spend(&e.pubkey) {
+            return; // over this sender's budget: dropped unread
+        }
+        let Some(conv) = self.conversation(&e.pubkey) else { return };
+        self.work.decrypts += 1;
+        let Ok(plain) = nip44::decrypt_with(&conv, &e.content) else { return };
         let Ok(s) = serde_json::from_str::<Signal>(&plain) else { return };
         if s.id().is_empty() || s.id().len() > MAX_ID {
             return;
@@ -573,8 +686,13 @@ impl LobbyNet {
                     self.active.insert(o.id.clone(), (from.clone(), self.now));
                     let by = self.player_or_key(&from);
                     self.notes.push(Note::Accepted { id: o.id, by });
-                } else if !is_active(self, &id) {
-                    // Too late (we gave up) or never ours: refuse it.
+                } else if !is_active(self, &id)
+                    && self.ended.iter().any(|(i, k)| *i == id && *k == from)
+                    && !self.refused.contains_key(&from)
+                {
+                    // Too late: ours, but we gave up. Refuse it, so they do
+                    // not wait on it (an id never ours gets no answer).
+                    self.refused.insert(from.clone(), self.now);
                     self.send(&from, Signal::Cancel { id });
                 }
             }
@@ -622,7 +740,9 @@ impl LobbyNet {
                 return; // ours stands; they drop theirs when ours arrives
             }
             self.notes.push(Note::ChallengeGone { id: o.id.clone() });
-            self.outgoing = None;
+            if let Some(o) = self.outgoing.take() {
+                self.ended(o);
+            }
             crossed = true;
         }
         if !crossed && (self.status != Status::Available || !self.incoming.is_empty() || self.outgoing.is_some()) {

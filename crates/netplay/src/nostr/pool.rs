@@ -133,6 +133,14 @@ impl Pool {
         self.shared.inbox.lock().unwrap().events.drain(..).collect()
     }
 
+    /// As `poll`, the oldest `max` at most; the rest stay for the next call
+    /// (the inbox keeps INBOX_MAX, dropping the oldest beyond that).
+    pub fn poll_max(&self, max: usize) -> Vec<Event> {
+        let mut inbox = self.shared.inbox.lock().unwrap();
+        let n = max.min(inbox.events.len());
+        inbox.events.drain(..n).collect()
+    }
+
     /// How many relays are connected now.
     pub fn connected(&self) -> usize {
         self.shared.relays.iter().filter(|r| r.connected.load(Ordering::SeqCst)).count()

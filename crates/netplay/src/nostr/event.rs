@@ -108,7 +108,9 @@ impl Event {
         let mut aux = [0u8; 32];
         getrandom::getrandom(&mut aux).expect("the system's random numbers");
         let id = from_hex(&e.id).expect("our own id is hex");
-        e.sig = schnorr_sign(&keys.secret_hex(), &id, &aux).expect("our own key signs");
+        // With the key as it is kept: no secret re-parsed per event.
+        let sig: Signature = keys.signing.sign_raw(&id, &aux).expect("our own key signs");
+        e.sig = to_hex(&sig.to_bytes());
         e
     }
 
