@@ -433,6 +433,12 @@ impl ByeHandle {
             let _ = self.socket.send_to(&b, self.peer);
         }
     }
+
+    /// The session's socket, for a rematch on the same port (so the
+    /// router's mapping, and the join code, still hold).
+    pub fn into_socket(self) -> UdpSocket {
+        self.socket
+    }
 }
 
 impl Link {

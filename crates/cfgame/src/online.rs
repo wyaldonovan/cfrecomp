@@ -265,6 +265,11 @@ impl Session {
         self.p2p.current_state() != ggrs::SessionState::Running
     }
 
+    /// The session's socket, kept for a rematch on the same port.
+    pub fn into_socket(self) -> Option<std::net::UdpSocket> {
+        self.bye.map(|b| b.into_socket())
+    }
+
     /// Tells the other player this one is leaving.
     pub fn leave(&mut self) {
         if let Some(b) = &self.bye {
