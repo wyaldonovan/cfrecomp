@@ -64,7 +64,7 @@ fn a_challenge_accepted_starts_a_session_with_the_challenger_as_host() {
     until(&mut [&mut a, &mut b], "challenged", |l| !l[1].incoming().is_empty());
     let (id, from, left) = b.incoming()[0].clone();
     assert_eq!(from.name, "Alice");
-    assert!(left <= 30 && left >= 25, "{left}");
+    assert!((25..=30).contains(&left), "{left}");
     assert!(matches!(a.outgoing(), Some((ref p, _)) if p.name == "Bob"));
     b.accept(&id).unwrap();
     let (mut ra, mut rb) = (None, None);

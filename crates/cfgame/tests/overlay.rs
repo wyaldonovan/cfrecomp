@@ -159,3 +159,29 @@ fn controls_page_names_the_connected_gamepads() {
     h.click("Player 2");
     assert!(h.texts.iter().any(|(t, _)| t.contains("not connected")), "{:?}", h.texts.iter().map(|t| &t.0).collect::<Vec<_>>());
 }
+
+/// Online opens on the Players list (and joins it); each player shows with
+/// their tag and status, a challenge to answer has Accept and Decline, and
+/// clicking Challenge challenges that player.
+#[test]
+fn the_online_page_lists_players_and_challenges() {
+    use netplay::nostr::{Player, Status};
+    let mut h = Harness::new();
+    assert!(matches!(h.click("Online"), Some(MenuAction::EnterLobby)));
+    let player = |name: &str, key: &str, status| Player { key: key.into(), name: name.into(), tag: format!("#{}", &key[..4]), status };
+    h.menu.set_online(cfgame::lobby::View::Players {
+        name: "Alice".into(),
+        players: vec![player("Bob", "3f2a0000", Status::Available), player("Carol", "c0c0aaaa", Status::InMatch)],
+        incoming: vec![("id1".into(), player("Dan", "d4d4bbbb", Status::Busy), 25)],
+        outgoing: None,
+        relays: 2,
+        note: None,
+    });
+    h.frame(Vec::new());
+    h.frame(Vec::new());
+    for t in ["Bob #3f2a", "Carol #c0c0", "in a match", "Accept", "Decline"] {
+        assert!(h.has(t), "{t:?} missing: {:?}", h.texts.iter().map(|t| &t.0).collect::<Vec<_>>());
+    }
+    assert!(matches!(h.click("Challenge"), Some(MenuAction::Challenge(k)) if k == "3f2a0000"), "only Bob can be challenged");
+    assert!(matches!(h.click("Accept"), Some(MenuAction::Accept(id)) if id == "id1"));
+}

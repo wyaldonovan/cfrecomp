@@ -31,6 +31,21 @@ pub enum MenuAction {
     LeaveOnline,
     /// Online, hosting: the joiner's reply code.
     Reply(String),
+    /// Join the Players list (opening the Online page does).
+    EnterLobby,
+    /// Leave the Players list.
+    LeaveLobby,
+    /// This player's name in the list.
+    SetName(String),
+    /// Challenge the player with this key.
+    Challenge(String),
+    /// Withdraw this player's challenge.
+    CancelChallenge,
+    /// Accept or decline the challenge with this id.
+    Accept(String),
+    Decline(String),
+    /// Never show the player with this key again.
+    Hide(String),
 }
 
 pub struct Menu {
@@ -52,13 +67,15 @@ pub struct Menu {
     join_text: String,
     /// The joiner's reply code, pasted by the host.
     reply_text: String,
+    /// The name being typed for the Players list.
+    name_text: String,
     /// What each player's controller sends the game now, and from what.
     live: [String; 2],
 }
 
 impl Menu {
     pub fn new(load_notices: Vec<String>) -> Menu {
-        Menu { open: false, page: Page::Main, waiting_for: None, notice: None, load_notices, player: 0, gamepads: Vec::new(), live: Default::default(), online: crate::lobby::View::Off, join_text: String::new(), reply_text: String::new() }
+        Menu { open: false, page: Page::Main, waiting_for: None, notice: None, load_notices, player: 0, gamepads: Vec::new(), live: Default::default(), online: crate::lobby::View::Off, join_text: String::new(), reply_text: String::new(), name_text: String::new() }
     }
 
     pub fn page(&self) -> Page {
@@ -192,7 +209,12 @@ impl Menu {
             if matches!(self.online, crate::lobby::View::Playing { .. }) {
                 ui.label("Online: the match keeps running while this menu is open.");
             }
-            for (label, page) in [("Online", Page::Online), ("Video", Page::Video), ("Audio", Page::Audio), ("Controls", Page::Controls), ("Text", Page::Text), ("Game", Page::Game)] {
+            if ui.button("Online").clicked() {
+                self.page = Page::Online;
+                self.notice = None;
+                action = Some(MenuAction::EnterLobby);
+            }
+            for (label, page) in [("Video", Page::Video), ("Audio", Page::Audio), ("Controls", Page::Controls), ("Text", Page::Text), ("Game", Page::Game)] {
                 if ui.button(label).clicked() {
                     self.page = page;
                     self.notice = None;
@@ -205,29 +227,122 @@ impl Menu {
         action
     }
 
+    /// Hosting or joining with a code, and the online settings.
+    fn code_page(&mut self, ui: &mut egui::Ui, s: &mut Settings) -> Option<MenuAction> {
+        let mut action = None;
+        ui.label("Play someone over the internet. One player hosts and sends the code (in Discord, say); the other pastes it here. The host is player 1. The game restarts from the beginning for both.");
+        ui.add_space(6.0);
+        if ui.button("Host a match").clicked() {
+            action = Some(MenuAction::Host);
+        }
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.add(egui::TextEdit::singleline(&mut self.join_text).hint_text("Paste the join code").desired_width(300.0));
+            if ui.button("Join").clicked() {
+                action = Some(MenuAction::Join(self.join_text.trim().to_string()));
+            }
+        });
+        ui.add_space(6.0);
+        ui.checkbox(&mut s.online.auto_delay, "Choose the input delay from the ping (recommended)");
+        ui.add_enabled(!s.online.auto_delay, egui::Slider::new(&mut s.online.input_delay, 0..=4).text("Input delay (frames)"));
+        ui.small("More delay hides more lag; less feels quicker. Each player picks their own.");
+        ui.small("Online you play with Player 1's controls (Controls page), whichever side you are.");
+        action
+    }
+
+    /// The Players list: name, challenges to answer, this player's
+    /// challenge, and everyone online.
+    #[allow(clippy::too_many_arguments)]
+    fn players_page(
+        &mut self,
+        ui: &mut egui::Ui,
+        name: &str,
+        players: &[netplay::nostr::Player],
+        incoming: &[(String, netplay::nostr::Player, u64)],
+        outgoing: Option<&(netplay::nostr::Player, u64)>,
+        relays: usize,
+        note: Option<&str>,
+    ) -> Option<MenuAction> {
+        use netplay::nostr::Status;
+        let mut action = None;
+        let gold = egui::Color32::from_rgb(255, 210, 90);
+        if name == "player" || name.is_empty() {
+            ui.label("Choose a name for the player list (3 to 16 characters):");
+        } else {
+            ui.label(format!("You are {name} in the player list."));
+        }
+        ui.horizontal(|ui| {
+            ui.add(egui::TextEdit::singleline(&mut self.name_text).hint_text("Your name").desired_width(200.0).char_limit(16));
+            if ui.button("Use this name").clicked() {
+                action = Some(MenuAction::SetName(self.name_text.trim().to_string()));
+            }
+        });
+        if relays == 0 {
+            ui.colored_label(gold, "Reaching the player list... (if this stays, the lobby servers cannot be reached; playing with a code below still works)");
+        }
+        if let Some(n) = note {
+            ui.colored_label(gold, n);
+        }
+        for (id, from, left) in incoming {
+            ui.add_space(4.0);
+            ui.label(egui::RichText::new(format!("{} {} challenges you ({left}s)", from.name, from.tag)).color(gold));
+            ui.horizontal(|ui| {
+                if ui.button("Accept").clicked() {
+                    action = Some(MenuAction::Accept(id.clone()));
+                }
+                if ui.button("Decline").clicked() {
+                    action = Some(MenuAction::Decline(id.clone()));
+                }
+            });
+            ui.small("Accepting restarts your game for the match. They will be player 1 (left), you player 2 (right).");
+        }
+        if let Some((to, left)) = outgoing {
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.label(format!("Waiting for {} {} to answer ({left}s)...", to.name, to.tag));
+                if ui.button("Cancel").clicked() {
+                    action = Some(MenuAction::CancelChallenge);
+                }
+            });
+        }
+        ui.add_space(6.0);
+        if players.is_empty() {
+            ui.label("Nobody else is in the list right now.");
+        }
+        egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
+            egui::Grid::new("players").num_columns(4).spacing([12.0, 4.0]).show(ui, |ui| {
+                for p in players {
+                    ui.label(format!("{} {}", p.name, p.tag));
+                    ui.label(p.status.as_str());
+                    if p.status == Status::Available && outgoing.is_none() {
+                        if ui.button("Challenge").clicked() {
+                            action = Some(MenuAction::Challenge(p.key.clone()));
+                        }
+                    } else {
+                        ui.label("");
+                    }
+                    if ui.small_button("Hide").clicked() {
+                        action = Some(MenuAction::Hide(p.key.clone()));
+                    }
+                    ui.end_row();
+                }
+            });
+        });
+        ui.small("You challenge as player 1 (left); whoever you challenge plays player 2 (right). Every match uses rollback netcode.");
+        action
+    }
+
     fn online_page(&mut self, ui: &mut egui::Ui, s: &mut Settings) -> Option<MenuAction> {
         use crate::lobby::View;
         let mut action = None;
         let gold = egui::Color32::from_rgb(255, 210, 90);
         match self.online.clone() {
             View::Off => {
-                ui.label("Play someone over the internet. One player hosts and sends the code (in Discord, say); the other pastes it here. The host is player 1. The game restarts from the beginning for both.");
+                action = self.code_page(ui, s);
                 ui.add_space(6.0);
-                if ui.button("Host a match").clicked() {
-                    action = Some(MenuAction::Host);
+                if ui.button("Show the player list").clicked() {
+                    action = Some(MenuAction::EnterLobby);
                 }
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    ui.add(egui::TextEdit::singleline(&mut self.join_text).hint_text("Paste the join code").desired_width(300.0));
-                    if ui.button("Join").clicked() {
-                        action = Some(MenuAction::Join(self.join_text.trim().to_string()));
-                    }
-                });
-                ui.add_space(6.0);
-                ui.checkbox(&mut s.online.auto_delay, "Choose the input delay from the ping (recommended)");
-                ui.add_enabled(!s.online.auto_delay, egui::Slider::new(&mut s.online.input_delay, 0..=4).text("Input delay (frames)"));
-                ui.small("More delay hides more lag; less feels quicker. Each player picks their own.");
-                ui.small("Online you play with Player 1's controls (Controls page), whichever side you are.");
             }
             View::Preparing => {
                 ui.label("Finding your address on the internet...");
@@ -301,8 +416,18 @@ impl Menu {
                     ui.small("Rematch reconnects with the same code; the other player presses Rematch too.");
                 }
             }
-            View::Players { .. } => {
-                // The Players tab (plan task 7).
+            View::Players { name, players, incoming, outgoing, relays, note } => {
+                action = self.players_page(ui, &name, &players, &incoming, outgoing.as_ref(), relays, note.as_deref());
+                ui.add_space(8.0);
+                ui.separator();
+                egui::CollapsingHeader::new("Play a friend with a code").show(ui, |ui| {
+                    if let Some(a) = self.code_page(ui, s) {
+                        action = Some(a);
+                    }
+                });
+                if ui.small_button("Leave the player list").clicked() {
+                    action = Some(MenuAction::LeaveLobby);
+                }
             }
             View::Failed { message } => {
                 ui.colored_label(gold, message);

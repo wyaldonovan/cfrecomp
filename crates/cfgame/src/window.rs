@@ -331,6 +331,36 @@ impl App {
                 }
             }
             Some(MenuAction::Rematch) => self.lobby.rematch(),
+            Some(MenuAction::EnterLobby) => self.enter_lobby(),
+            Some(MenuAction::LeaveLobby) => self.lobby.leave_lobby(),
+            Some(MenuAction::SetName(name)) => match self.lobby.set_name(&name) {
+                Ok(()) => {
+                    let mut s = self.settings.clone();
+                    s.players.name = name;
+                    self.apply(s);
+                }
+                Err(e) => self.menu.say(e),
+            },
+            Some(MenuAction::Challenge(key)) => {
+                if let Err(e) = self.lobby.challenge(&key) {
+                    self.menu.say(e);
+                }
+            }
+            Some(MenuAction::CancelChallenge) => self.lobby.cancel_challenge(),
+            Some(MenuAction::Accept(id)) => {
+                if let Err(e) = self.lobby.accept(&id) {
+                    self.menu.say(e);
+                }
+            }
+            Some(MenuAction::Decline(id)) => self.lobby.decline(&id),
+            Some(MenuAction::Hide(key)) => {
+                self.lobby.hide(&key);
+                let mut s = self.settings.clone();
+                if !s.players.hidden.contains(&key) {
+                    s.players.hidden.push(key);
+                }
+                self.apply(s);
+            }
             Some(MenuAction::Reply(code)) => {
                 if let Err(e) = self.lobby.add_reply(&code) {
                     self.menu.say(e);
@@ -352,7 +382,9 @@ impl App {
             }
         };
         self.lobby.cancel();
+        self.lobby.leave_lobby();
         self.lobby.set_rom(rom.identity());
+        self.lobby.rom_ok(rom.is_known_good());
         let mut machine = match Machine::boot(rom) {
             Ok(m) => m,
             Err(e) => {
@@ -460,6 +492,39 @@ impl App {
         self.last = Some((out.vi, out.fb));
     }
 
+    /// Joins the Players list: makes this player's key the first time, and
+    /// connects to the relays in the background.
+    fn enter_lobby(&mut self) {
+        if self.lobby.in_lobby() || !self.playing() {
+            return;
+        }
+        let mut s = self.settings.clone();
+        let keys = match netplay::nostr::Keys::from_secret_hex(&s.players.key) {
+            Ok(k) => k,
+            Err(_) => {
+                let k = netplay::nostr::Keys::generate();
+                s.players.key = k.secret_hex();
+                k
+            }
+        };
+        let urls: Vec<String> = if s.players.relays.is_empty() {
+            netplay::nostr::RELAYS.iter().map(|r| r.to_string()).collect()
+        } else {
+            s.players.relays.clone()
+        };
+        let mut net = netplay::nostr::LobbyNet::new(keys, env!("CFGAME_BUILD").into(), netplay::nostr::Pool::connect(&urls));
+        if !s.players.name.is_empty() {
+            let _ = net.set_name(&s.players.name);
+        }
+        net.set_hidden(s.players.hidden.clone());
+        if let Err(e) = self.lobby.enter_lobby(net) {
+            self.menu.say(e);
+        }
+        if s != self.settings {
+            self.apply(s);
+        }
+    }
+
     /// Runs a frame if one is due, keeping the 59.94 Hz pace.
     fn frame_if_due(&mut self) {
         let now = Instant::now();
@@ -543,7 +608,8 @@ impl App {
         } else {
             None
         };
-        let show = !matches!(ui, Ui::None) || bars.is_some();
+        let notice = if self.menu.open { None } else { self.lobby.notice() };
+        let show = !matches!(ui, Ui::None) || bars.is_some() || notice.is_some();
         if let (true, Some(state), Some(window)) = (show, self.egui_state.as_mut(), self.window.as_ref()) {
             // Larger windows get a larger menu.
             let ppp = window.scale_factor() as f32;
@@ -553,6 +619,15 @@ impl App {
             let menu = &mut self.menu;
             let (fighters, bar_pads, cache) = (self.fighters, self.bar_pads, &mut self.bar_cache);
             let full = self.egui_ctx.run(raw, |ctx| {
+                if let Some(text) = &notice {
+                    // A challenge waiting: shown over the game, never taking input.
+                    let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("challenge notice")));
+                    let font = egui::FontId::proportional(16.0);
+                    let galley = ctx.fonts(|f| f.layout_no_wrap(text.clone(), font, egui::Color32::from_rgb(255, 210, 90)));
+                    let at = egui::pos2(ctx.screen_rect().center().x - galley.size().x / 2.0, 12.0);
+                    painter.rect_filled(egui::Rect::from_min_size(at, galley.size()).expand(8.0), 6.0, egui::Color32::from_black_alpha(190));
+                    painter.galley(at, galley, egui::Color32::WHITE);
+                }
                 if let Some(rects) = bars {
                     let ppp = ctx.pixels_per_point();
                     for p in 0..2 {
