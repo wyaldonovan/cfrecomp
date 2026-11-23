@@ -122,6 +122,53 @@ pub fn public_addr(
     result
 }
 
+/// Sends one Binding request through `sock` to the first of
+/// [`STUN_SERVERS`] that resolves, and does not wait for the answer. This
+/// keeps the router's mapping for the socket alive while a player waits
+/// (routers forget idle UDP mappings after 30 s or so; every 15 s is
+/// plenty). The answer, when it comes, is ignored by the handshake and by
+/// the link. The server's address is looked up once and then remembered,
+/// so only the first call can wait on DNS.
+pub fn keepalive(sock: &UdpSocket) {
+    static RESOLVED: std::sync::Mutex<Option<SocketAddr>> = std::sync::Mutex::new(None);
+    let cached = *RESOLVED.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(addr) = cached {
+        send_request(sock, addr);
+        return;
+    }
+    if let Some(addr) = resolve_first(STUN_SERVERS) {
+        *RESOLVED.lock().unwrap_or_else(|e| e.into_inner()) = Some(addr);
+        send_request(sock, addr);
+    }
+}
+
+#[cfg(test)]
+/// [`keepalive`] with a chosen server list and no remembering. True if a
+/// request was sent.
+fn keepalive_to(sock: &UdpSocket, servers: &[&str]) -> bool {
+    match resolve_first(servers) {
+        Some(addr) => send_request(sock, addr),
+        None => false,
+    }
+}
+
+/// The first IPv4 address any of `servers` resolves to.
+fn resolve_first(servers: &[&str]) -> Option<SocketAddr> {
+    servers.iter().find_map(|s| {
+        s.to_socket_addrs()
+            .ok()
+            .and_then(|mut it| it.find(SocketAddr::is_ipv4))
+    })
+}
+
+fn send_request(sock: &UdpSocket, addr: SocketAddr) -> bool {
+    let mut txid = [0u8; 12];
+    if getrandom::getrandom(&mut txid).is_err() {
+        return false;
+    }
+    sock.send_to(&binding_request(&txid), addr).is_ok()
+}
+
 fn ask_servers(
     sock: &UdpSocket,
     servers: &[&str],
@@ -361,6 +408,32 @@ mod tests {
             client.read_timeout().unwrap(),
             Some(Duration::from_millis(777))
         );
+    }
+
+    /// One binding request goes to the first server that resolves, and the
+    /// call does not wait for an answer.
+    #[test]
+    fn keepalive_sends_one_request_without_waiting() {
+        let server = UdpSocket::bind("127.0.0.1:0").unwrap();
+        server
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let server_addr = server.local_addr().unwrap().to_string();
+        let client = UdpSocket::bind("127.0.0.1:0").unwrap();
+        client.set_nonblocking(true).unwrap();
+        let started = Instant::now();
+        assert!(keepalive_to(
+            &client,
+            &["no-such-host.invalid:3478", &server_addr]
+        ));
+        assert!(started.elapsed() < Duration::from_secs(2));
+        let mut buf = [0u8; 64];
+        let (n, from) = server.recv_from(&mut buf).unwrap();
+        assert_eq!(n, 20);
+        assert_eq!(&buf[0..2], &BINDING_REQUEST.to_be_bytes());
+        assert_eq!(&buf[4..8], &MAGIC.to_be_bytes());
+        assert_eq!(from, client.local_addr().unwrap());
+        assert!(!keepalive_to(&client, &["no-such-host.invalid:3478"]));
     }
 
     #[test]

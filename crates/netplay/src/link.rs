@@ -16,11 +16,22 @@
 //!
 //! Handshake: the joiner sends Hello to the code's public and LAN addresses
 //! every 100 ms. The host answers each Hello with a HelloAck to whatever
-//! address it came from (that is the hole punch), and starts sending its own
-//! Hellos there. The joiner keeps the first host address that answers. A
-//! side is connected once it has a HelloAck from the other, which also gives
-//! the round-trip time. Late Hellos are still answered by [`Link`], so a lost
-//! HelloAck is made up for.
+//! address it came from, and starts sending its own Hellos there. The
+//! joiner keeps the first host address that answers. A side is connected
+//! once it has a HelloAck from the other, which also gives the round-trip
+//! time. Late Hellos are still answered by [`Link`], so a lost HelloAck is
+//! made up for.
+//!
+//! Most home routers drop a packet from an address they have not sent to,
+//! so the joiner's first Hellos can die at the host's router. For that the
+//! joiner can pass back a reply code (a [`JoinCode`] with its own addresses
+//! and the session key); [`Connecting::add_candidates`] makes the host send
+//! Hellos to it every 100 ms too. With both sides sending at once, both
+//! routers open (two-way hole punching).
+//!
+//! STUN answers (a late reply to [`crate::stun::keepalive`]) can arrive on
+//! the same socket; they start `0x01 0x01` and carry the STUN magic number,
+//! and are dropped before anything else looks at them.
 
 use std::io::ErrorKind;
 use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
@@ -44,10 +55,13 @@ const RESEND: Duration = Duration::from_millis(100);
 pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 /// The host sends its own Hellos to at most this many joiner addresses.
 const MAX_CANDIDATES: usize = 4;
+/// The STUN magic number, at bytes 4..8 of every STUN packet.
+const STUN_MAGIC: [u8; 4] = [0x21, 0x12, 0xA4, 0x42];
 
 const MSG_VERSION: &str = "The other player has a different version of the game";
 const MSG_ROM: &str = "The other player has a different ROM";
 const MSG_WRONG_SESSION: &str = "That code is for a different session";
+const MSG_WRONG_REPLY: &str = "That reply code is for a different session";
 
 /// What each side tells the other before playing.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -149,6 +163,13 @@ fn mismatch(me: &Hello, theirs: &Wire) -> Option<&'static str> {
     }
 }
 
+/// True for a STUN message (RFC 5389 header: two zero top bits, the magic
+/// number at bytes 4..8). Hellos of this protocol never match: their second
+/// byte is the protocol's high byte, 0.
+fn is_stun(p: &[u8]) -> bool {
+    p.len() >= 20 && p[0] & 0xC0 == 0 && p[4..8] == STUN_MAGIC && p[1] != 0
+}
+
 /// Reads one packet; `None` when nothing is waiting. Errors caused by an
 /// earlier send to a closed port are skipped.
 fn recv(socket: &UdpSocket, buf: &mut [u8]) -> Option<(usize, SocketAddr)> {
@@ -180,10 +201,15 @@ pub struct Connecting {
     /// code is passed on).
     clock: Option<Instant>,
     timeout: Duration,
+    /// Host only: when the joiner was last heard from. After a third of
+    /// the timeout of silence the host goes back to waiting.
+    last_heard: Option<Instant>,
     /// The joiner's chosen host address, or the host's confirmed joiner.
     peer: Option<SocketAddr>,
     /// Host only: joiner addresses that sent a good Hello.
     candidates: Vec<SocketAddr>,
+    /// Host only: joiner addresses from a reply code.
+    given: Vec<SocketAddr>,
     ping: Option<u32>,
     next_send: Instant,
     connected: bool,
@@ -193,7 +219,8 @@ pub struct Connecting {
 
 /// Starts hosting on `socket`; `me.key` is the session key put in the join
 /// code. The host waits for a joiner as long as it is polled, then has 15
-/// seconds to finish the handshake.
+/// seconds to finish the handshake. If the joiner goes quiet for 5 of them
+/// (it gave up), the host goes back to waiting, so the code stays good.
 pub fn host(socket: UdpSocket, me: Hello) -> Connecting {
     Connecting::new(socket, me, Role::Host, None)
 }
@@ -227,8 +254,10 @@ impl Connecting {
             start: now,
             clock,
             timeout: HANDSHAKE_TIMEOUT,
+            last_heard: None,
             peer: None,
             candidates: Vec::new(),
+            given: Vec::new(),
             ping: None,
             next_send: now,
             connected: false,
@@ -237,10 +266,56 @@ impl Connecting {
         }
     }
 
-    /// Changes the 15-second handshake timeout (for tests).
+    /// Changes the 15-second handshake timeout. The host's "joiner went
+    /// quiet" reset scales with it (a third of it). `Duration::MAX` means
+    /// never give up.
     pub fn with_timeout(mut self, timeout: Duration) -> Connecting {
         self.timeout = timeout;
         self
+    }
+
+    /// Never gives up: for a rematch joiner waiting for the host to press
+    /// Rematch. Same as `with_timeout(Duration::MAX)`.
+    pub fn patient(self) -> Connecting {
+        self.with_timeout(Duration::MAX)
+    }
+
+    /// The handshake's socket, for sending STUN keepalives through it
+    /// (see [`crate::stun::keepalive`]) while waiting.
+    pub fn socket(&self) -> &UdpSocket {
+        &self.socket
+    }
+
+    /// Host only: takes the joiner's reply code. Its public and LAN
+    /// addresses get the host's Hellos every 100 ms from now on, so both
+    /// routers open. The code's key must be this session's. May be called
+    /// again (a joiner that retried from a new port); the newest win.
+    pub fn add_candidates(&mut self, code: &JoinCode) -> Result<(), String> {
+        if !matches!(self.role, Role::Host) {
+            return Err("Only the host takes a reply code".into());
+        }
+        if code.key != self.me.key {
+            return Err(MSG_WRONG_REPLY.into());
+        }
+        let mut added = false;
+        for a in [code.public, code.lan] {
+            let a = SocketAddr::V4(a);
+            if a.ip().is_unspecified() || a.port() == 0 {
+                continue;
+            }
+            added = true;
+            self.given.retain(|&g| g != a);
+            self.given.push(a);
+        }
+        if !added {
+            return Err("That reply code has no address in it".into());
+        }
+        while self.given.len() > MAX_CANDIDATES {
+            self.given.remove(0);
+        }
+        // Punch at once rather than waiting for the next resend.
+        self.next_send = Instant::now();
+        Ok(())
     }
 
     /// Reads what has arrived, sends what is due, and says where things
@@ -259,6 +334,14 @@ impl Connecting {
             return Status::Connected;
         }
         let now = Instant::now();
+        if let (Role::Host, Some(last)) = (&self.role, self.last_heard) {
+            if now.duration_since(last) >= self.timeout / 3 {
+                // The joiner gave up; wait for it (or another) afresh.
+                self.clock = None;
+                self.last_heard = None;
+                self.candidates.clear();
+            }
+        }
         if let Some(clock) = self.clock {
             if now.duration_since(clock) >= self.timeout {
                 let msg = format!(
@@ -276,7 +359,11 @@ impl Connecting {
             let to: Vec<SocketAddr> = match (&self.role, self.peer) {
                 (Role::Join { .. }, Some(p)) => vec![p],
                 (Role::Join { targets, .. }, None) => targets.clone(),
-                (Role::Host, _) => self.candidates.clone(),
+                (Role::Host, _) => {
+                    let mut to = self.candidates.clone();
+                    to.extend(self.given.iter().filter(|g| !self.candidates.contains(g)));
+                    to
+                }
             };
             for a in to {
                 let _ = self.socket.send_to(&hello, a);
@@ -287,6 +374,9 @@ impl Connecting {
 
     fn waiting_text(&self) -> &'static str {
         match self.role {
+            Role::Host if self.candidates.is_empty() && !self.given.is_empty() => {
+                "Reaching the other player"
+            }
             Role::Host if self.candidates.is_empty() => "Waiting for the other player to join",
             Role::Host => "Connecting to the other player",
             Role::Join { .. } => "Reaching the other player",
@@ -305,6 +395,9 @@ impl Connecting {
     }
 
     fn handle(&mut self, p: &[u8], src: SocketAddr) {
+        if is_stun(p) {
+            return;
+        }
         let is_host = matches!(self.role, Role::Host);
         let from_host_address = match &self.role {
             Role::Host => false,
@@ -358,9 +451,11 @@ impl Connecting {
         }
 
         if is_host {
+            let now = Instant::now();
             if self.clock.is_none() {
-                self.clock = Some(Instant::now());
+                self.clock = Some(now);
             }
+            self.last_heard = Some(now);
             if !self.candidates.contains(&src) && self.candidates.len() < MAX_CANDIDATES {
                 self.candidates.push(src);
                 // Punch back at once rather than waiting for the next resend.
@@ -811,6 +906,222 @@ mod tests {
             std::thread::sleep(Duration::from_millis(2));
         }
         assert!(seen);
+    }
+
+    /// Polls `c` until it stops waiting or `limit` passes.
+    fn poll_until_done(c: &mut Connecting, limit: Duration) -> Status {
+        let end = Instant::now() + limit;
+        loop {
+            let s = c.poll();
+            if !matches!(s, Status::Waiting(_)) || Instant::now() >= end {
+                return s;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    /// A joiner whose own Hellos never reach the host (as behind a router
+    /// that drops them): it only answers the host's Hellos. The host must
+    /// connect through the reply code alone.
+    #[test]
+    fn host_connects_to_candidates_it_was_given() {
+        let key = 0x0BAD_CAFE;
+        let mut h = host(bind_any().unwrap(), hello(key));
+        let joiner = UdpSocket::bind("127.0.0.1:0").unwrap();
+        joiner.set_nonblocking(true).unwrap();
+        let reply = JoinCode {
+            public: SocketAddrV4::new(Ipv4Addr::LOCALHOST, closed_port()),
+            lan: SocketAddrV4::new(Ipv4Addr::LOCALHOST, port_of(&joiner)),
+            key,
+        };
+        h.add_candidates(&reply).unwrap();
+        assert_eq!(
+            h.poll(),
+            Status::Waiting("Reaching the other player".into())
+        );
+        let end = Instant::now() + Duration::from_secs(5);
+        let mut buf = [0u8; 512];
+        let mut got_hello = false;
+        let status = loop {
+            let s = h.poll();
+            while let Some((n, src)) = recv(&joiner, &mut buf) {
+                if let Some(w) = decode_hello(&buf[..n]) {
+                    if !w.ack && w.key == key {
+                        got_hello = true;
+                        let ack = encode_hello(&hello(key), true, 5, w.stamp);
+                        joiner.send_to(&ack, src).unwrap();
+                    }
+                }
+            }
+            if !matches!(s, Status::Waiting(_)) || Instant::now() >= end {
+                break s;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        };
+        assert!(got_hello, "the host never sent a Hello to the reply code");
+        assert_eq!(status, Status::Connected);
+        let link = h.into_link().unwrap();
+        assert_eq!(link.peer().port(), port_of(&joiner));
+    }
+
+    /// Both sides sending at once (the reply-code flow) still connects
+    /// both, to each other.
+    #[test]
+    fn host_and_join_connect_with_reply_code() {
+        let hs = bind_any().unwrap();
+        let hp = port_of(&hs);
+        let key = random_key();
+        let mut h = host(hs, hello(key));
+        let js = bind_any().unwrap();
+        let jp = port_of(&js);
+        let mut j = join(js, &code_for(hp, key), hello(0));
+        let reply = JoinCode {
+            public: SocketAddrV4::new(Ipv4Addr::LOCALHOST, closed_port()),
+            lan: SocketAddrV4::new(Ipv4Addr::LOCALHOST, jp),
+            key,
+        };
+        h.add_candidates(&reply).unwrap();
+        let (sh, sj) = drive(&mut h, &mut j, Duration::from_secs(5));
+        assert_eq!((sh, sj), (Status::Connected, Status::Connected));
+        assert_eq!(h.into_link().unwrap().peer().port(), jp);
+        assert_eq!(j.into_link().unwrap().peer().port(), hp);
+    }
+
+    #[test]
+    fn add_candidates_refuses_other_keys_and_joiners() {
+        let mut h = host(bind_any().unwrap(), hello(5));
+        let reply = JoinCode {
+            public: SocketAddrV4::new(Ipv4Addr::LOCALHOST, 4000),
+            lan: SocketAddrV4::new(Ipv4Addr::LOCALHOST, 4001),
+            key: 6,
+        };
+        let e = h.add_candidates(&reply).unwrap_err();
+        assert_eq!(e, "That reply code is for a different session");
+        let empty = JoinCode {
+            public: SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0),
+            lan: SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0),
+            key: 5,
+        };
+        assert!(h.add_candidates(&empty).is_err());
+        assert_eq!(
+            h.poll(),
+            Status::Waiting("Waiting for the other player to join".into())
+        );
+        let mut j = join(bind_any().unwrap(), &code_for(4000, 5), hello(0));
+        let ok = JoinCode { key: 5, ..reply };
+        assert!(j.add_candidates(&ok).is_err());
+    }
+
+    /// A joiner says Hello, then gives up. The host goes back to waiting
+    /// instead of timing out, and a later joiner still gets in.
+    #[test]
+    fn host_clock_resets_when_the_joiner_goes_quiet() {
+        let key = 77;
+        let timeout = Duration::from_millis(600);
+        let hs = bind_any().unwrap();
+        let hp = port_of(&hs);
+        let mut h = host(hs, hello(key)).with_timeout(timeout);
+        let quitter = UdpSocket::bind("127.0.0.1:0").unwrap();
+        quitter
+            .send_to(&encode_hello(&hello(key), false, 1, 0), ("127.0.0.1", hp))
+            .unwrap();
+        // Well past the timeout, with no more Hellos.
+        let end = Instant::now() + timeout * 3;
+        while Instant::now() < end {
+            let s = h.poll();
+            assert!(matches!(s, Status::Waiting(_)), "{s:?}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            h.poll(),
+            Status::Waiting("Waiting for the other player to join".into())
+        );
+        let mut j = join(bind_any().unwrap(), &code_for(hp, key), hello(0));
+        let (sh, sj) = drive(&mut h, &mut j, Duration::from_secs(5));
+        assert_eq!((sh, sj), (Status::Connected, Status::Connected));
+    }
+
+    /// The other side of the reset: a joiner that keeps saying Hello but
+    /// never finishes still times the host out.
+    #[test]
+    fn host_times_out_a_joiner_that_never_finishes() {
+        let key = 78;
+        let timeout = Duration::from_millis(600);
+        let hs = bind_any().unwrap();
+        let hp = port_of(&hs);
+        let mut h = host(hs, hello(key)).with_timeout(timeout);
+        let stuck = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let end = Instant::now() + timeout * 4;
+        let mut next = Instant::now();
+        let s = loop {
+            if Instant::now() >= next {
+                let p = encode_hello(&hello(key), false, 1, 0);
+                stuck.send_to(&p, ("127.0.0.1", hp)).unwrap();
+                next = Instant::now() + Duration::from_millis(50);
+            }
+            let s = h.poll();
+            if !matches!(s, Status::Waiting(_)) || Instant::now() >= end {
+                break s;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        match s {
+            Status::Failed(m) => assert!(m.starts_with("Could not reach"), "{m}"),
+            s => panic!("{s:?}"),
+        }
+    }
+
+    /// A rematch joiner waits for the host for as long as it takes.
+    #[test]
+    fn patient_joiner_never_times_out_or_overflows() {
+        let code = code_for(closed_port(), 1);
+        for mut j in [
+            join(bind_any().unwrap(), &code, hello(0)).patient(),
+            join(bind_any().unwrap(), &code, hello(0)).with_timeout(Duration::MAX),
+        ] {
+            let s = poll_until_done(&mut j, Duration::from_millis(300));
+            assert_eq!(s, Status::Waiting("Reaching the other player".into()));
+        }
+        let mut h = host(bind_any().unwrap(), hello(1)).patient();
+        assert!(matches!(h.poll(), Status::Waiting(_)));
+    }
+
+    /// A late STUN answer (from a keepalive) reaching the handshake is
+    /// ignored, even when its bytes happen to look like this session's key.
+    #[test]
+    fn stun_replies_are_ignored_by_the_handshake() {
+        let mut txid = [0u8; 12];
+        txid[0] = 9;
+        let mut stun = vec![0x01, 0x01, 0x00, 0x0C];
+        stun.extend_from_slice(&0x2112_A442u32.to_be_bytes());
+        stun.extend_from_slice(&txid);
+        stun.extend_from_slice(&[0x00, 0x20, 0x00, 0x08, 0, 1, 0x11, 0x22, 1, 2, 3, 4]);
+        // Bytes 3..7 are where a Hello keeps its key.
+        let key = u32::from_be_bytes([stun[3], stun[4], stun[5], stun[6]]);
+        for key in [key, 1234] {
+            let hs = bind_any().unwrap();
+            let hp = port_of(&hs);
+            let mut h = host(hs, hello(key));
+            let server = UdpSocket::bind("127.0.0.1:0").unwrap();
+            server.set_nonblocking(true).unwrap();
+            server.send_to(&stun, ("127.0.0.1", hp)).unwrap();
+            std::thread::sleep(Duration::from_millis(30));
+            assert_eq!(
+                h.poll(),
+                Status::Waiting("Waiting for the other player to join".into())
+            );
+            std::thread::sleep(Duration::from_millis(30));
+            let mut buf = [0u8; 64];
+            assert!(recv(&server, &mut buf).is_none(), "the host answered STUN");
+        }
+    }
+
+    #[test]
+    fn socket_is_the_handshake_socket() {
+        let hs = bind_any().unwrap();
+        let hp = port_of(&hs);
+        let h = host(hs, hello(1));
+        assert_eq!(port_of(h.socket()), hp);
     }
 
     #[test]
