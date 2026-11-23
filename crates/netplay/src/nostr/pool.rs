@@ -24,8 +24,8 @@ pub const RELAYS: &[&str] = &["wss://nos.lol", "wss://relay.primal.net", "wss://
 /// How long to wait for a TCP connection, a TLS handshake or a WebSocket
 /// upgrade before giving up on this try.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
-/// How long a read waits before the thread looks at its queue again.
-const READ_TICK: Duration = Duration::from_millis(25);
+/// How long the thread rests when there is nothing to read.
+const IDLE: Duration = Duration::from_millis(10);
 const BACKOFF_FIRST: Duration = Duration::from_secs(1);
 const BACKOFF_MAX: Duration = Duration::from_secs(30);
 /// A connection that lasted this long resets the backoff.
@@ -171,6 +171,14 @@ fn is_timeout(e: &tungstenite::Error) -> bool {
     matches!(e, tungstenite::Error::Io(io) if io.kind() == ErrorKind::WouldBlock || io.kind() == ErrorKind::TimedOut)
 }
 
+/// A send went out or waits in the WebSocket's buffer (flushed later).
+fn sent(r: Result<(), tungstenite::Error>) -> bool {
+    match r {
+        Ok(()) => true,
+        Err(e) => is_timeout(&e),
+    }
+}
+
 /// Sleeps `d` in short steps; false when the pool stops meanwhile.
 fn nap(shared: &Shared, d: Duration) -> bool {
     let end = Instant::now() + d;
@@ -220,13 +228,14 @@ fn open(url: &str) -> Result<Ws, String> {
     let _ = stream.set_nodelay(true);
     let config = WebSocketConfig::default().max_message_size(Some(MESSAGE_MAX)).max_frame_size(Some(MESSAGE_MAX));
     let (mut ws, _) = tungstenite::client_tls_with_config(req, stream, Some(config), None).map_err(|e| e.to_string())?;
-    // Short reads from here on, so the thread keeps sending and stopping.
+    // Non-blocking from here on, so the thread keeps sending and can stop
+    // (a timed-out blocking read leaves a Windows socket undefined).
     let tcp = match ws.get_mut() {
         MaybeTlsStream::Plain(s) => s,
         MaybeTlsStream::NativeTls(s) => s.get_mut(),
         _ => return Err("an unknown stream".into()),
     };
-    tcp.set_read_timeout(Some(READ_TICK)).map_err(|e| e.to_string())?;
+    tcp.set_nonblocking(true).map_err(|e| e.to_string())?;
     Ok(ws)
 }
 
@@ -248,7 +257,7 @@ fn run(shared: &Shared, relay: &Relay, mut ws: Ws) {
             for (id, filters) in list {
                 let mut req = vec![json!("REQ"), json!(id)];
                 req.extend(filters);
-                if ws.send(Message::text(Value::Array(req).to_string())).is_err() {
+                if !sent(ws.send(Message::text(Value::Array(req).to_string()))) {
                     return;
                 }
             }
@@ -256,22 +265,25 @@ fn run(shared: &Shared, relay: &Relay, mut ws: Ws) {
         }
         loop {
             let Some(m) = relay.outbox.lock().unwrap().pop_front() else { break };
-            if ws.send(Message::text(m.clone())).is_err() {
+            if !sent(ws.send(Message::text(m.clone()))) {
                 relay.outbox.lock().unwrap().push_front(m);
                 return;
             }
         }
         if last_ping.elapsed() >= PING_EVERY {
-            if ws.send(Message::Ping(Vec::new().into())).is_err() {
+            if !sent(ws.send(Message::Ping(Vec::new().into()))) {
                 return;
             }
             last_ping = Instant::now();
+        }
+        if !sent(ws.flush()) {
+            return;
         }
         match ws.read() {
             Ok(Message::Text(t)) => receive(shared, t.as_str()),
             Ok(Message::Close(_)) => return,
             Ok(_) => {}
-            Err(e) if is_timeout(&e) => {}
+            Err(e) if is_timeout(&e) => std::thread::sleep(IDLE),
             Err(_) => return,
         }
     }

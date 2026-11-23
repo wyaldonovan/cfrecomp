@@ -159,13 +159,21 @@ fn is_timeout(e: &tungstenite::Error) -> bool {
     matches!(e, tungstenite::Error::Io(io) if io.kind() == ErrorKind::WouldBlock || io.kind() == ErrorKind::TimedOut)
 }
 
+/// A send went out or waits in the WebSocket's buffer (flushed later).
+fn sent(r: Result<(), tungstenite::Error>) -> bool {
+    match r {
+        Ok(()) => true,
+        Err(e) => is_timeout(&e),
+    }
+}
+
 fn serve(s: TcpStream, shared: Arc<Mutex<Shared>>, stop: Arc<AtomicBool>, generation: Arc<AtomicU64>) {
     let gen0 = generation.load(Ordering::SeqCst);
     if s.set_nonblocking(false).is_err() || s.set_read_timeout(Some(Duration::from_secs(2))).is_err() {
         return;
     }
     let Ok(mut ws) = tungstenite::accept(s) else { return };
-    if ws.get_mut().set_read_timeout(Some(Duration::from_millis(10))).is_err() {
+    if ws.get_mut().set_nonblocking(true).is_err() {
         return;
     }
     let id = {
@@ -181,17 +189,20 @@ fn serve(s: TcpStream, shared: Arc<Mutex<Shared>>, stop: Arc<AtomicBool>, genera
             Ok(Message::Text(t)) => handle(&mut ws, t.as_str(), &shared, &mut subs),
             Ok(Message::Close(_)) => false,
             Ok(_) => true,
-            Err(e) if is_timeout(&e) => true,
+            Err(e) if is_timeout(&e) => {
+                std::thread::sleep(Duration::from_millis(2));
+                true
+            }
             Err(_) => false,
         };
-        if !alive {
+        if !alive || !sent(ws.flush()) {
             break;
         }
         let live = shared.lock().unwrap().outboxes.get_mut(&id).map(std::mem::take).unwrap_or_default();
         let mut ok = true;
         for e in &live {
             for (sid, filters) in &subs {
-                if filters.iter().any(|f| matches(f, e)) && ws.send(Message::text(json!(["EVENT", sid, e]).to_string())).is_err() {
+                if filters.iter().any(|f| matches(f, e)) && !sent(ws.send(Message::text(json!(["EVENT", sid, e]).to_string()))) {
                     ok = false;
                 }
             }
@@ -207,12 +218,12 @@ fn serve(s: TcpStream, shared: Arc<Mutex<Shared>>, stop: Arc<AtomicBool>, genera
 /// Answers one client message; false when the connection should close.
 fn handle(ws: &mut WebSocket<TcpStream>, text: &str, shared: &Mutex<Shared>, subs: &mut Vec<(String, Vec<Value>)>) -> bool {
     let Ok(Value::Array(msg)) = serde_json::from_str::<Value>(text) else {
-        return ws.send(Message::text(json!(["NOTICE", "not a JSON array"]).to_string())).is_ok();
+        return sent(ws.send(Message::text(json!(["NOTICE", "not a JSON array"]).to_string())));
     };
     let reply = match msg.first().and_then(Value::as_str) {
         Some("EVENT") => {
             let Some(e) = msg.get(1).and_then(|v| serde_json::from_value::<Event>(v.clone()).ok()) else {
-                return ws.send(Message::text(json!(["NOTICE", "invalid: not an event"]).to_string())).is_ok();
+                return sent(ws.send(Message::text(json!(["NOTICE", "invalid: not an event"]).to_string())));
             };
             let mut sh = shared.lock().unwrap();
             sh.received.push(e.clone());
@@ -238,7 +249,7 @@ fn handle(ws: &mut WebSocket<TcpStream>, text: &str, shared: &Mutex<Shared>, sub
         }
         Some("REQ") => {
             let Some(sid) = msg.get(1).and_then(Value::as_str).map(str::to_string) else {
-                return ws.send(Message::text(json!(["NOTICE", "invalid: REQ without id"]).to_string())).is_ok();
+                return sent(ws.send(Message::text(json!(["NOTICE", "invalid: REQ without id"]).to_string())));
             };
             let filters: Vec<Value> = msg[2..].to_vec();
             let t = now();
@@ -271,7 +282,7 @@ fn handle(ws: &mut WebSocket<TcpStream>, text: &str, shared: &Mutex<Shared>, sub
         }
         _ => vec![json!(["NOTICE", "unknown message"])],
     };
-    reply.into_iter().all(|r| ws.send(Message::text(r.to_string())).is_ok())
+    reply.into_iter().all(|r| sent(ws.send(Message::text(r.to_string()))))
 }
 
 #[cfg(test)]
