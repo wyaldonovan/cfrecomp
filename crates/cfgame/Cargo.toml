@@ -26,3 +26,6 @@ rfd = "0.15"
 egui = "0.32"
 egui-wgpu = "0.32"
 egui-winit = { version = "0.32", default-features = false, features = ["links", "wayland", "x11"] }
+
+[dev-dependencies]
+netplay = { path = "../netplay", features = ["fake-relay"] }

@@ -234,3 +234,27 @@ fn online_input_delay_defaults_saves_and_checks() {
     assert_eq!(s.online.input_delay, 2);
     assert!(notices.iter().any(|n| n.contains("online.input_delay")), "{notices:?}");
 }
+
+/// The Players list's settings: no name or key until first used, kept when
+/// saved, and a relay that is not a WebSocket address falls back to the
+/// built-in relays with a notice.
+#[test]
+fn players_settings_default_save_and_check() {
+    let d = Settings::default();
+    assert!(d.players.name.is_empty() && d.players.key.is_empty() && d.players.hidden.is_empty() && d.players.relays.is_empty());
+    let p = temp("players", None);
+    let mut s = Settings::default();
+    s.players.name = "Bob".into();
+    s.players.key = "11".repeat(32);
+    s.players.hidden = vec!["22".repeat(32)];
+    s.players.relays = vec!["wss://relay.example".into()];
+    s.save(&p).unwrap();
+    let (back, notices) = Settings::load(&p);
+    assert!(notices.is_empty(), "{notices:?}");
+    assert_eq!(back.players, s.players);
+    let p = temp("badplayers", Some("[players]\nrelays = [\"http://not-a-relay\"]\nkey = \"xyz\"\n"));
+    let (s, notices) = Settings::load(&p);
+    assert!(s.players.relays.is_empty() && s.players.key.is_empty());
+    assert!(notices.iter().any(|n| n.contains("players.relays")), "{notices:?}");
+    assert!(notices.iter().any(|n| n.contains("players.key")), "{notices:?}");
+}

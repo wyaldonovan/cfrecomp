@@ -301,6 +301,9 @@ impl Menu {
                     ui.small("Rematch reconnects with the same code; the other player presses Rematch too.");
                 }
             }
+            View::Players { .. } => {
+                // The Players tab (plan task 7).
+            }
             View::Failed { message } => {
                 ui.colored_label(gold, message);
                 if ui.button("OK").clicked() {

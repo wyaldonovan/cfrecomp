@@ -21,6 +21,7 @@ pub struct Settings {
     pub controls: Controls,
     pub text: Text,
     pub online: Online,
+    pub players: Players,
     pub game: Game,
 }
 
@@ -128,6 +129,25 @@ fn player(v: &Value, p: usize, into: &mut PlayerControls, n: &mut Vec<String>) {
         }
         Some(other) => n.push(format!("{section}.bindings = {} is not a list of bindings; using the default", short(other))),
     }
+}
+
+/// The Players list: this player's name and key, the players they hid,
+/// and relays to use instead of the built-in ones.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Players {
+    /// Shown in the list (3 to 16 characters); asked for the first time.
+    pub name: String,
+    /// This player's secret key (64 hex digits), made on first use.
+    pub key: String,
+    /// Public keys never shown or heard from.
+    pub hidden: Vec<String>,
+    /// WebSocket addresses of relays; empty for the built-in ones.
+    pub relays: Vec<String>,
+}
+
+fn is_key_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|c| c.is_ascii_hexdigit())
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -238,7 +258,7 @@ impl Settings {
             }
         };
         let n = &mut notices;
-        unknown(&t, "", &["rom", "video", "audio", "controls", "text", "game", "online"], n);
+        unknown(&t, "", &["rom", "video", "audio", "controls", "text", "game", "online", "players"], n);
         field(&t, "", "rom", &mut s.rom, |_| true, n);
         if let Some(v) = section(&t, "video", n) {
             unknown(v, "video", &["scale", "aspect", "filter", "vsync", "window"], n);
@@ -282,6 +302,20 @@ impl Settings {
             unknown(g, "game", &["unlock_all", "move_lists"], n);
             field(g, "game", "unlock_all", &mut s.game.unlock_all, |_| true, n);
             field(g, "game", "move_lists", &mut s.game.move_lists, |_| true, n);
+        }
+        if let Some(pl) = section(&t, "players", n) {
+            unknown(pl, "players", &["name", "key", "hidden", "relays"], n);
+            field(pl, "players", "name", &mut s.players.name, |x: &String| x.chars().count() <= 16 && !x.chars().any(char::is_control), n);
+            field(pl, "players", "key", &mut s.players.key, |x: &String| x.is_empty() || is_key_hex(x), n);
+            field(pl, "players", "hidden", &mut s.players.hidden, |x: &Vec<String>| x.iter().all(|k| is_key_hex(k)), n);
+            field(
+                pl,
+                "players",
+                "relays",
+                &mut s.players.relays,
+                |x: &Vec<String>| x.iter().all(|r| r.starts_with("wss://") || r.starts_with("ws://")),
+                n,
+            );
         }
         if let Some(o) = section(&t, "online", n) {
             unknown(o, "online", &["auto_delay", "input_delay"], n);

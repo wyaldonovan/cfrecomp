@@ -6,11 +6,36 @@
 //! the machine).
 
 use crate::online::{End, Role, Session};
+use netplay::nostr::{LobbyNet, Note, Player, Signal, Status as Presence};
 use netplay::{Connecting, Hello, JoinCode, Mapping, Status};
 use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};
 use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+type HostPrep = Arc<dyn Fn() -> Result<Hosted, String> + Send + Sync>;
+type JoinPrep = Arc<dyn Fn(u32) -> Result<Joiner, String> + Send + Sync>;
+
+/// A challenge answered within this many seconds (the lobby protocol's).
+const CHALLENGE_SECS: u64 = netplay::nostr::lobby::CHALLENGE_TIMEOUT;
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+/// A challenge from the Players list being answered and connected: the
+/// challenger hosts (player 1), the challenged joins (player 2).
+struct Challenge {
+    id: String,
+    peer: Player,
+    role: Role,
+    /// When it was sent or accepted (Unix seconds).
+    at: u64,
+    accepted: bool,
+    /// The host's join code or the joiner's reply code has gone out.
+    sent_code: bool,
+}
 
 /// A host ready to wait: its socket, the join code for it, a note for the
 /// player (e.g. that only the same network will work), and the router's
@@ -70,6 +95,17 @@ pub enum View {
     Playing { role: Role, ping: Option<u32> },
     Ended { message: String, can_rematch: bool },
     Failed { message: String },
+    /// The lobby list: this player's name, the players online, challenges
+    /// to answer (id, from, seconds left), this player's challenge waiting
+    /// for an answer (to, seconds left), relays reached, and a line to show.
+    Players {
+        name: String,
+        players: Vec<Player>,
+        incoming: Vec<(String, Player, u64)>,
+        outgoing: Option<(Player, u64)>,
+        relays: usize,
+        note: Option<String>,
+    },
 }
 
 pub struct Lobby {
@@ -81,6 +117,21 @@ pub struct Lobby {
     /// The router's port mapping, kept for rematches until shutdown.
     mapping: Option<Mapping>,
     last_keepalive: Instant,
+    /// The Players list, while this player is in it.
+    net: Option<LobbyNet>,
+    /// The ROM is the known good USA dump (the only one the lobby takes).
+    rom_ok: bool,
+    host_prep: HostPrep,
+    join_prep: JoinPrep,
+    /// Challenges to answer: id, from, received (Unix seconds).
+    incoming: Vec<(String, Player, u64)>,
+    /// A challenge sent or accepted, until its session starts.
+    challenge: Option<Challenge>,
+    /// A line for the Players tab (why a challenge did not happen).
+    lobby_note: Option<String>,
+    /// When each player was last challenged (Unix seconds): the other side
+    /// drops a second challenge within the protocol's gap as a flood.
+    last_challenged: Vec<(String, u64)>,
 }
 
 /// This machine's address on the local network, with `port`.
@@ -126,7 +177,234 @@ impl Lobby {
     /// `hello` is this game's build and ROM (its key is set per session);
     /// `input_delay` in frames, `None` to choose it from the ping.
     pub fn new(hello: Hello, input_delay: Option<usize>, report_dir: PathBuf) -> Lobby {
-        Lobby { state: State::Off, hello, input_delay, report_dir, mapping: None, last_keepalive: Instant::now() }
+        Lobby {
+            state: State::Off,
+            hello,
+            input_delay,
+            report_dir,
+            mapping: None,
+            last_keepalive: Instant::now(),
+            net: None,
+            rom_ok: false,
+            host_prep: Arc::new(prepare_host),
+            join_prep: Arc::new(prepare_join),
+            incoming: Vec::new(),
+            challenge: None,
+            lobby_note: None,
+            last_challenged: Vec::new(),
+        }
+    }
+
+    /// How hosting and joining get their sockets and codes for challenges
+    /// from the list (tests use loopback; the game the router and STUN).
+    pub fn set_preparers(
+        &mut self,
+        host: impl Fn() -> Result<Hosted, String> + Send + Sync + 'static,
+        join: impl Fn(u32) -> Result<Joiner, String> + Send + Sync + 'static,
+    ) {
+        self.host_prep = Arc::new(host);
+        self.join_prep = Arc::new(join);
+    }
+
+    /// Whether the ROM is the known good USA dump.
+    pub fn rom_ok(&mut self, known_good: bool) {
+        self.rom_ok = known_good;
+    }
+
+    /// Joins the Players list (only with the known good ROM).
+    pub fn enter_lobby(&mut self, net: LobbyNet) -> Result<(), String> {
+        if !self.rom_ok {
+            net.shutdown();
+            return Err("The player list needs the standard USA ROM of Clay Fighter: Sculptor's Cut. Playing a friend with a code still works.".into());
+        }
+        if let Some(old) = self.net.replace(net) {
+            old.shutdown();
+        }
+        self.lobby_note = None;
+        Ok(())
+    }
+
+    /// Leaves the Players list (others see this player go at once).
+    pub fn leave_lobby(&mut self) {
+        self.cancel_challenge();
+        for (id, _, _) in std::mem::take(&mut self.incoming) {
+            if let Some(n) = self.net.as_mut() {
+                n.decline(&id);
+            }
+        }
+        if let Some(n) = self.net.take() {
+            n.shutdown();
+        }
+    }
+
+    pub fn in_lobby(&self) -> bool {
+        self.net.is_some()
+    }
+
+    /// This player's name in the list (3 to 16 printable characters).
+    pub fn set_name(&mut self, name: &str) -> Result<(), String> {
+        self.net.as_mut().ok_or("Not in the player list.")?.set_name(name)
+    }
+
+    /// Never shows or hears from this player again.
+    pub fn hide(&mut self, key: &str) {
+        if let Some(n) = self.net.as_mut() {
+            n.hide(key);
+        }
+        self.incoming.retain(|(_, p, _)| p.key != key);
+    }
+
+    /// The players online (not this one).
+    pub fn players(&self) -> Vec<Player> {
+        self.net.as_ref().map(|n| n.players()).unwrap_or_default()
+    }
+
+    pub fn relays_connected(&self) -> usize {
+        self.net.as_ref().map(|n| n.relays_connected()).unwrap_or(0)
+    }
+
+    /// Challenges `key`; hosting is prepared at once so the match starts
+    /// quickly when they accept.
+    pub fn challenge(&mut self, key: &str) -> Result<(), String> {
+        if !matches!(self.state, State::Off | State::Failed(_)) || self.challenge.is_some() {
+            return Err("Finish what you are doing first.".into());
+        }
+        let net = self.net.as_mut().ok_or("Not in the player list.")?;
+        let peer = net.players().into_iter().find(|p| p.key == key).ok_or("That player is not in the list any more.")?;
+        let now = unix_now();
+        let gap = netplay::nostr::lobby::CHALLENGE_GAP;
+        if self.last_challenged.iter().any(|(k, at)| k == key && now.saturating_sub(*at) < gap) {
+            return Err(format!("Wait a few seconds before challenging {} again.", peer.name));
+        }
+        let id = net.challenge(key)?;
+        self.last_challenged.retain(|(k, at)| k != key && now.saturating_sub(*at) < gap);
+        self.last_challenged.push((key.to_string(), now));
+        let prep = self.host_prep.clone();
+        self.host_with(move || prep());
+        self.challenge = Some(Challenge { id, peer, role: Role::Host, at: unix_now(), accepted: false, sent_code: false });
+        self.lobby_note = None;
+        Ok(())
+    }
+
+    /// Withdraws this player's challenge (before or while connecting).
+    pub fn cancel_challenge(&mut self) {
+        if let Some(c) = self.challenge.take() {
+            if let Some(n) = self.net.as_mut() {
+                match c.role {
+                    Role::Host => n.cancel(&c.id),
+                    Role::Join => n.decline(&c.id),
+                }
+            }
+            if !self.playing() {
+                self.state = State::Off;
+            }
+        }
+    }
+
+    /// Accepts a challenge: this player joins as player 2 when the
+    /// challenger's code arrives.
+    pub fn accept(&mut self, id: &str) -> Result<(), String> {
+        if !matches!(self.state, State::Off | State::Failed(_)) || self.challenge.is_some() {
+            return Err("Finish what you are doing first.".into());
+        }
+        let at = self.incoming.iter().position(|(i, _, _)| i == id).ok_or("That challenge is over.")?;
+        let (id, peer, _) = self.incoming.remove(at);
+        let net = self.net.as_mut().ok_or("Not in the player list.")?;
+        net.accept(&id)?;
+        for (other, _, _) in std::mem::take(&mut self.incoming) {
+            net.decline(&other);
+        }
+        self.state = State::Off;
+        self.challenge = Some(Challenge { id, peer, role: Role::Join, at: unix_now(), accepted: true, sent_code: false });
+        self.lobby_note = None;
+        Ok(())
+    }
+
+    pub fn decline(&mut self, id: &str) {
+        self.incoming.retain(|(i, _, _)| i != id);
+        if let Some(n) = self.net.as_mut() {
+            n.decline(id);
+        }
+    }
+
+    /// Challenges to answer: id, from, seconds left.
+    pub fn incoming(&self) -> Vec<(String, Player, u64)> {
+        let now = unix_now();
+        self.incoming.iter().map(|(i, p, at)| (i.clone(), p.clone(), CHALLENGE_SECS.saturating_sub(now.saturating_sub(*at)))).collect()
+    }
+
+    /// This player's challenge waiting for an answer: to, seconds left.
+    pub fn outgoing(&self) -> Option<(Player, u64)> {
+        self.challenge
+            .as_ref()
+            .filter(|c| c.role == Role::Host && !c.accepted)
+            .map(|c| (c.peer.clone(), CHALLENGE_SECS.saturating_sub(unix_now().saturating_sub(c.at))))
+    }
+
+    /// The line shown over the game while a challenge waits for an answer.
+    pub fn notice(&self) -> Option<String> {
+        self.incoming().into_iter().next().map(|(_, p, left)| format!("{} {} challenges you: Esc, then Online, to answer ({left}s)", p.name, p.tag))
+    }
+
+    /// What the lobby protocol reported.
+    fn on_note(&mut self, note: Note) {
+        let mine = |c: &Option<Challenge>, id: &str| c.as_ref().is_some_and(|c| c.id == id);
+        match note {
+            Note::Challenged { id, from } => self.incoming.push((id, from, unix_now())),
+            Note::ChallengeGone { id } | Note::Declined { id, .. } => {
+                self.incoming.retain(|(i, _, _)| *i != id);
+                if mine(&self.challenge, &id) && !self.playing() {
+                    let c = self.challenge.take().expect("checked");
+                    self.lobby_note = Some(format!("{} did not take the challenge.", c.peer.name));
+                    self.state = State::Off;
+                }
+            }
+            Note::Accepted { id, .. } => {
+                if let Some(c) = self.challenge.as_mut().filter(|c| c.id == id) {
+                    c.accepted = true;
+                    c.at = unix_now();
+                }
+            }
+            Note::HostCode { id, code } => {
+                if mine(&self.challenge, &id) && matches!(self.state, State::Off) {
+                    let prep = self.join_prep.clone();
+                    if let Err(e) = self.join_with(&code, move |k| prep(k)) {
+                        self.lobby_note = Some(e);
+                    }
+                }
+            }
+            Note::ReplyCode { id, code } => {
+                if mine(&self.challenge, &id) {
+                    let _ = self.add_reply(&code);
+                }
+            }
+        }
+    }
+
+    /// Sends the codes a challenge's connection needs once they exist.
+    fn drive_challenge(&mut self) {
+        let Some(c) = self.challenge.as_mut() else { return };
+        if c.sent_code || !c.accepted {
+            return;
+        }
+        let code = match (&self.state, c.role) {
+            (State::Hosting { code, .. }, Role::Host) => Some(Signal::HostCode { id: c.id.clone(), code: code.encode() }),
+            (State::Joining { reply: Some(r), .. }, Role::Join) => Some(Signal::ReplyCode { id: c.id.clone(), code: r.encode() }),
+            _ => None,
+        };
+        if let (Some(sig), Some(net)) = (code, self.net.as_mut()) {
+            net.send(&c.peer.key, sig);
+            c.sent_code = true;
+        }
+    }
+
+    /// What the list shows about this player.
+    fn presence(&self) -> Presence {
+        match self.state {
+            State::Playing { .. } => Presence::InMatch,
+            State::Off if self.challenge.is_none() && self.incoming.is_empty() => Presence::Available,
+            _ => Presence::Busy,
+        }
     }
 
     /// The ROM this game runs (checked against the other player's).
@@ -199,9 +477,33 @@ impl Lobby {
         self.state = State::Hosting { conn, code, note, status: "Waiting for the other player to join...".into() };
     }
 
-    /// Moves the connection along. Returns this machine's role when a
-    /// session has just started (the game must then restart from power-on).
+    /// Moves the lobby and the connection along. Returns this machine's
+    /// role when a session has just started (the game must then restart
+    /// from power-on).
     pub fn poll(&mut self) -> Option<Role> {
+        let notes = self.net.as_mut().map(|n| n.tick(unix_now())).unwrap_or_default();
+        for n in notes {
+            self.on_note(n);
+        }
+        let started = self.poll_connection();
+        if started.is_some() {
+            self.challenge = None;
+        }
+        if let (Some(_), State::Failed(m)) = (&self.challenge, &self.state) {
+            // A challenge's connection failed: back to the list, saying why.
+            self.lobby_note = Some(m.clone());
+            self.cancel_challenge();
+            self.state = State::Off;
+        }
+        self.drive_challenge();
+        let presence = self.presence();
+        if let Some(n) = self.net.as_mut() {
+            n.set_status(presence);
+        }
+        started
+    }
+
+    fn poll_connection(&mut self) -> Option<Role> {
         self.keep_alive();
         let state = std::mem::replace(&mut self.state, State::Off);
         let (next, started) = match state {
@@ -334,8 +636,10 @@ impl Lobby {
         self.state = State::Off;
     }
 
-    /// On quitting: leaves, and takes the port mapping off the router.
+    /// On quitting: leaves the list and any match, and takes the port
+    /// mapping off the router.
     pub fn shutdown(&mut self) {
+        self.leave_lobby();
         self.cancel();
         if let Some(m) = self.mapping.take() {
             m.remove();
@@ -343,6 +647,22 @@ impl Lobby {
     }
 
     pub fn view(&self) -> View {
+        if let Some(net) = &self.net {
+            if self.challenge.is_some() || matches!(self.state, State::Off) {
+                let note = match &self.challenge {
+                    Some(c) if c.accepted => Some(format!("Connecting to {}...", c.peer.name)),
+                    _ => self.lobby_note.clone(),
+                };
+                return View::Players {
+                    name: net.name().to_string(),
+                    players: net.players(),
+                    incoming: self.incoming(),
+                    outgoing: self.outgoing(),
+                    relays: net.relays_connected(),
+                    note,
+                };
+            }
+        }
         match &self.state {
             State::Off => View::Off,
             State::Preparing(_) | State::PreparingJoin { .. } => View::Preparing,
