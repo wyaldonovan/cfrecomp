@@ -831,6 +831,10 @@ fn fuzz_lobby_events_never_panic() {
     let mut a = lobby(&r, "Alice");
     let me = a.public_key();
     let attacker = Pool::connect(&[r.url()]);
+    // Both connected and a subscribed (its own presence came back) before
+    // the cases go out: queued while connecting, most would be dropped.
+    wait_for(10, || attacker.connected() == 1);
+    pump(&mut [&mut a], t, |ls, _| ls[0].relays_connected() == 1 && ls[0].work().events > 0);
     let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
     let keys: Vec<Keys> = (0..8).map(|_| Keys::generate()).collect();
     let n = 400;
@@ -890,6 +894,9 @@ fn fuzz_lobby_events_never_panic() {
     let sentinel = Keys::generate();
     attacker.publish(&Event::sign(&sentinel, 30078, presence_tags(BUILD, t + 120), r#"{"name":"Sentinel","status":"available"}"#.into(), t));
     let notes = pump(&mut [&mut a], t, |ls, _| lists(ls[0], "Sentinel"));
+    let from_attacker = r.received().iter().filter(|e| keys.iter().any(|k| k.public_hex() == e.pubkey)).count();
+    assert_eq!(from_attacker, n, "every fuzz case reached the relay");
+    assert!(a.work().decrypts > 0 && a.work().presences_parsed > 0, "and the lobby looked at them: {:?}", a.work());
     // Whatever came through is well formed and bounded.
     for p in a.players() {
         assert!(!p.name.is_empty() && p.name.chars().count() <= 16 && !p.name.chars().any(char::is_control));
