@@ -285,6 +285,53 @@ mod tests {
         b
     }
 
+    /// Random and mutated responses, as from a hostile server or a
+    /// stranger guessing at the socket: parsing never panics or loops.
+    #[test]
+    fn fuzz_binding_responses() {
+        let mut x = 0xA5A5_5A5A_1234_8765u64;
+        let mut next = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        let good = response(
+            &[mapped_v4([10, 0, 0, 1], 9), xor_mapped_v4([203, 0, 113, 7], 50123), attr(0x8022, b"srv")],
+            &TXID,
+        );
+        let mut found = 0;
+        for _ in 0..200_000 {
+            let mut r = good.clone();
+            for _ in 0..next() % 6 {
+                match next() % 5 {
+                    0 => {
+                        let at = (next() % r.len() as u64) as usize;
+                        r[at] = next() as u8;
+                    }
+                    // A length field, the header's or an attribute's.
+                    1 => {
+                        let at = [2usize, 22, 34, 46][(next() % 4) as usize].min(r.len() - 1);
+                        r[at] = next() as u8;
+                    }
+                    2 => r.truncate((next() % (r.len() as u64 + 1)) as usize),
+                    3 => r.extend((0..next() % 64).map(|_| next() as u8)),
+                    _ => r = (0..next() % 120).map(|_| next() as u8).collect(),
+                }
+                if r.is_empty() {
+                    r.push(0);
+                }
+            }
+            if next() % 3 == 0 && r.len() >= 20 {
+                r[0..2].copy_from_slice(&BINDING_SUCCESS.to_be_bytes());
+                r[4..8].copy_from_slice(&MAGIC.to_be_bytes());
+                r[8..20].copy_from_slice(&TXID);
+            }
+            found += parse_binding_response(&r, &TXID).is_some() as u32;
+        }
+        assert!(found > 1000, "{found}");
+    }
+
     #[test]
     fn reads_xor_mapped_address() {
         let r = response(&[xor_mapped_v4([203, 0, 113, 7], 50123)], &TXID);

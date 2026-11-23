@@ -82,9 +82,9 @@ fn shift_scale(shift: u8) -> f32 {
     }
 }
 
-/// Decodes the texels a tile describes to RGBA8. `tlut_mode` is the other
-/// mode's TLUT field: 0 none, 2 RGBA16, 3 IA16.
-pub fn decode_tile(tmem: &Tmem, tile: &Tile, tlut_mode: u32) -> (u32, u32, Vec<u8>) {
+/// The width and height of the texture a tile describes (its size,
+/// limited by its wrap masks and to 1024).
+pub fn tile_dims(tile: &Tile) -> (u32, u32) {
     let mut w = ((tile.lrs.saturating_sub(tile.uls)) >> 2) + 1;
     let mut h = ((tile.lrt.saturating_sub(tile.ult)) >> 2) + 1;
     if tile.mask_s != 0 {
@@ -93,7 +93,13 @@ pub fn decode_tile(tmem: &Tmem, tile: &Tile, tlut_mode: u32) -> (u32, u32, Vec<u
     if tile.mask_t != 0 {
         h = h.min(1 << tile.mask_t);
     }
-    let (w, h) = (w.min(1024), h.min(1024));
+    (w.min(1024), h.min(1024))
+}
+
+/// Decodes the texels a tile describes to RGBA8. `tlut_mode` is the other
+/// mode's TLUT field: 0 none, 2 RGBA16, 3 IA16.
+pub fn decode_tile(tmem: &Tmem, tile: &Tile, tlut_mode: u32) -> (u32, u32, Vec<u8>) {
+    let (w, h) = tile_dims(tile);
     let m = &tmem.0;
     let at = |a: usize| m[a & 0xFFF];
     let tlut = |idx: usize| -> [u8; 4] {
@@ -161,6 +167,30 @@ pub fn decode_tile(tmem: &Tmem, tile: &Tile, tlut_mode: u32) -> (u32, u32, Vec<u
 }
 
 impl RdpState {
+    /// The work (bytes or texels written to TMEM) a LOAD_TLUT of `count`
+    /// entries does.
+    pub fn tlut_cost(count: u32) -> u64 {
+        count.min(256) as u64 * 4
+    }
+
+    /// The work a LOAD_BLOCK does.
+    pub fn block_cost(&self, uls: u32, lrs: u32) -> u64 {
+        let texels = lrs.saturating_sub(uls) + 1;
+        if self.tex_image.size == 3 {
+            texels as u64
+        } else {
+            (texel_bytes(texels, self.tex_image.size) as u64).div_ceil(8) * 8
+        }
+    }
+
+    /// The work a LOAD_TILE does.
+    pub fn tile_cost(&self, uls: u32, ult: u32, lrs: u32, lrt: u32) -> u64 {
+        let width = (lrs >> 2).saturating_sub(uls >> 2) + 1;
+        let height = (lrt >> 2).saturating_sub(ult >> 2) + 1;
+        let row = if self.tex_image.size == 3 { width } else { texel_bytes(width, self.tex_image.size) };
+        height as u64 * row as u64
+    }
+
     fn touch_tmem(&mut self) {
         self.tex_cache.generation += 1;
         self.tex_cache.entries.clear();
@@ -254,12 +284,26 @@ impl RdpState {
 
     /// The texture a tile describes, decoded (cached until the next load).
     pub fn texture(&mut self, tile: u8) -> Option<TextureRef> {
+        let mut unlimited = u64::MAX;
+        self.texture_within(tile, &mut unlimited)
+    }
+
+    /// [`texture`](Self::texture), if decoding it (one unit per texel; a
+    /// cached one is free) fits in `budget`, which pays for it. `None`
+    /// when it does not fit.
+    pub fn texture_within(&mut self, tile: u8, budget: &mut u64) -> Option<TextureRef> {
         let t = self.tiles[(tile & 7) as usize];
         let tlut = (self.other_h >> 14) & 3;
         let key = tile_key(&t, tlut);
         if let Some((_, r)) = self.tex_cache.entries.iter().find(|(k, _)| *k == key) {
             return Some(r.clone());
         }
+        let (w, h) = tile_dims(&t);
+        let cost = w as u64 * h as u64;
+        if cost > *budget {
+            return None;
+        }
+        *budget -= cost;
         let (w, h, rgba) = decode_tile(&self.tmem, &t, tlut);
         let r = TextureRef {
             key: fnv64(&rgba, w, h),

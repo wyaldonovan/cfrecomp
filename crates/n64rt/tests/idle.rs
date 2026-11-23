@@ -75,3 +75,16 @@ fn cache_reanalyses_when_the_code_at_an_address_changes() {
     // And back.
     assert!(c.get(0x8000_1000, 0x8000_1008, &[0x8CC8_0008, 0x1100_FFFE, NOP]).is_some());
 }
+
+/// A loop at the very top of the address space (TLB-mapped kseg3): the
+/// loop's end address wrapped past 2^32, which panicked in a debug build.
+/// The analysis must say what it says anywhere else.
+#[test]
+fn loop_at_the_top_of_the_address_space() {
+    let words = [0x8CC8_0008, 0x1100_FFFE, NOP];
+    let low = analyze(0x8000_1000, &words);
+    assert!(low.is_some());
+    for top in [0xFFFF_FFF4, 0xFFFF_FFF8, 0xFFFF_FFFC] {
+        assert_eq!(analyze(top, &words), low, "{top:08X}");
+    }
+}

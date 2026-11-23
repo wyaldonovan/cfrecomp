@@ -241,6 +241,47 @@ mod tests {
         assert_eq!(tried, 28 * 31);
     }
 
+    /// Random text and mutated codes, pasted by a stranger: decoding never
+    /// panics, and whatever decodes encodes back to the same code.
+    #[test]
+    fn fuzz_pasted_codes() {
+        let mut x = 0x0123_4567_89AB_CDEFu64;
+        let mut next = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        let good: Vec<char> = sample().encode().chars().collect();
+        let odd = ['é', '中', '\u{0}', '\u{FFFF}', '-', ' ', '\n', 'O', 'l', 'U', '😀'];
+        let mut decoded = 0;
+        for _ in 0..100_000 {
+            let s: String = match next() % 3 {
+                0 => (0..next() % 60)
+                    .map(|_| match next() % 3 {
+                        0 => ALPHABET[(next() % 32) as usize] as char,
+                        1 => odd[(next() % odd.len() as u64) as usize],
+                        _ => char::from_u32((next() % 0x11_0000) as u32).unwrap_or('?'),
+                    })
+                    .collect(),
+                1 => {
+                    let mut c = good.clone();
+                    for _ in 0..next() % 4 {
+                        let at = (next() % c.len() as u64) as usize;
+                        c[at] = ALPHABET[(next() % 32) as usize] as char;
+                    }
+                    c.into_iter().collect()
+                }
+                _ => String::from_utf8_lossy(&(0..next() % 80).map(|_| next() as u8).collect::<Vec<u8>>()).into_owned(),
+            };
+            if let Ok(code) = JoinCode::decode(&s) {
+                decoded += 1;
+                assert_eq!(JoinCode::decode(&code.encode()), Ok(code));
+            }
+        }
+        assert!(decoded > 0);
+    }
+
     #[test]
     fn wrong_length_and_bad_characters() {
         let s = sample().encode();

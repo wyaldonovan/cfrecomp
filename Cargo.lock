@@ -2073,6 +2073,7 @@ name = "netplay"
 version = "0.1.0"
 dependencies = [
  "bincode",
+ "bitfield-rle",
  "getrandom 0.2.17",
  "ggrs",
 ]

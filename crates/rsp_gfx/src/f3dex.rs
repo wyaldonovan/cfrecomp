@@ -14,6 +14,16 @@ pub(crate) const G_LIGHTING: u32 = 0x0002_0000;
 
 /// Most commands one task may run before we call it a runaway list.
 const COMMAND_BUDGET: u32 = 2_000_000;
+/// Most vertices one task may draw (32 MB of them); a game draws a few
+/// thousand. Past it, triangles are dropped.
+pub(crate) const MAX_VERTS: usize = 1 << 20;
+/// Most draw commands one task may produce; past it, they are dropped.
+pub(crate) const MAX_CMDS: usize = 1 << 17;
+/// Most TMEM work one task may do: texels decoded plus bytes loaded. TMEM
+/// holds 4 KB, so a game's frame needs a tiny part of this; a list that
+/// asks for more (a 1024x1024 tile decoded or loaded over and over) has
+/// the rest of its loads and decodes skipped.
+pub(crate) const TMEM_WORK: u64 = 1 << 24;
 /// The microcode's display list stack depth.
 const DL_STACK: usize = 18;
 const MV_STACK: usize = 10;
@@ -66,6 +76,10 @@ pub(crate) struct Rsp {
     rdphalf1: u32,
     fog_mul: f32,
     fog_off: f32,
+    /// Vertices drawn so far by this task.
+    pub verts_drawn: usize,
+    /// TMEM work left for this task (see [`TMEM_WORK`]).
+    pub tmem_work: u64,
 }
 
 pub(crate) fn mat_mul(a: &Mat, b: &Mat) -> Mat {
@@ -97,6 +111,8 @@ impl Rsp {
             rdphalf1: 0,
             fog_mul: 0.0,
             fog_off: 0.0,
+            verts_drawn: 0,
+            tmem_work: TMEM_WORK,
         }
     }
 
@@ -406,6 +422,10 @@ impl Rsp {
     }
 
     fn tri(&mut self, st: &mut GfxState, out: &mut DrawList, a: u32, b: u32, c: u32) {
+        if self.verts_drawn >= MAX_VERTS {
+            st.log_once(0xBF, "drew more vertices than one task may: the rest are dropped");
+            return;
+        }
         let v = |i: u32| self.verts[(i / 2) as usize % 32];
         let tri = [v(a), v(b), v(c)];
         let in_front = tri.iter().all(Self::inside);
@@ -433,17 +453,29 @@ impl Rsp {
         for i in 1..pv.len() - 1 {
             verts.extend([pv[0], pv[i], pv[i + 1]]);
         }
+        if self.verts_drawn + verts.len() > MAX_VERTS {
+            self.verts_drawn = MAX_VERTS;
+            st.log_once(0xBF, "drew more vertices than one task may: the rest are dropped");
+            return;
+        }
+        self.verts_drawn += verts.len();
         if let Some(DrawCmd::Tris { verts: last, state: s }) = out.cmds.last_mut() {
             if *s == state {
                 last.extend(verts);
                 return;
             }
         }
-        out.cmds.push(DrawCmd::Tris { verts, state });
+        push(st, out, DrawCmd::Tris { verts, state });
     }
 
-    pub fn render_state(&self, st: &mut GfxState, tile: Option<u8>) -> RenderState {
-        let tex = tile.and_then(|t| st.rdp.texture(t));
+    pub fn render_state(&mut self, st: &mut GfxState, tile: Option<u8>) -> RenderState {
+        let tex = tile.and_then(|t| {
+            let r = st.rdp.texture_within(t, &mut self.tmem_work);
+            if r.is_none() {
+                st.log_once(0xF4, "decoded more texels than one task may: the rest are drawn untextured");
+            }
+            r
+        });
         let r = &st.rdp;
         RenderState {
             combine: r.combine,
@@ -460,4 +492,13 @@ impl Rsp {
             z_image: r.z_image,
         }
     }
+}
+
+/// Adds a draw command, unless the task has made [`MAX_CMDS`] already.
+pub(crate) fn push(st: &mut GfxState, out: &mut DrawList, cmd: DrawCmd) {
+    if out.cmds.len() >= MAX_CMDS {
+        st.log_once(0xF6, "made more draw commands than one task may: the rest are dropped");
+        return;
+    }
+    out.cmds.push(cmd);
 }

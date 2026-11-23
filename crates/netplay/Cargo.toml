@@ -10,3 +10,8 @@ rust-version.workspace = true
 ggrs = "0.13"
 bincode = "1.3"
 getrandom = "0.2"
+
+[dev-dependencies]
+# Already in the build (GGRS decodes inputs with it): the link's own
+# decoder is checked against it.
+bitfield-rle = "=0.2.1"

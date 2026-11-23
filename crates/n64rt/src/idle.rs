@@ -56,16 +56,17 @@ pub fn analyze(top: u32, words: &[u32]) -> Option<IdleLoop> {
     if words.len() < 2 || words.len() > 16 {
         return None;
     }
-    let end = top + 4 * words.len() as u32;
+    // Offsets from `top`, wrapping like the CPU's addresses.
+    let len_bytes = 4 * words.len() as u32;
     for (i, &w) in words.iter().enumerate() {
-        let pc = top + 4 * i as u32;
+        let pc = top.wrapping_add(4 * i as u32);
         let op = decode(w);
         if let Some(t) = target(pc, op) {
             let last_branch = i == words.len() - 2;
             if last_branch && t != top {
                 return None;
             }
-            if !last_branch && (top..end).contains(&t) {
+            if !last_branch && t.wrapping_sub(top) < len_bytes {
                 return None;
             }
         } else if i == words.len() - 2 {

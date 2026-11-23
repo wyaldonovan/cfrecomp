@@ -20,7 +20,7 @@
 //! not remove it (the game keeps it across rematches).
 
 use std::io::{ErrorKind, Read, Write};
-use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpStream, ToSocketAddrs, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, TcpStream, UdpSocket};
 use std::time::{Duration, Instant};
 
 /// What the router's port list shows for our mappings.
@@ -201,7 +201,14 @@ fn gateways(lan: Ipv4Addr) -> Vec<Ipv4Addr> {
 fn os_default_gateways(lan: Ipv4Addr) -> Vec<Ipv4Addr> {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    std::process::Command::new("route")
+    // System32's route.exe by its full path: a bare "route" is looked for
+    // in the game's own folder first. Nothing from the network is in the
+    // command line.
+    let route = std::env::var_os("SystemRoot")
+        .map(|r| std::path::PathBuf::from(r).join("System32").join("route.exe"))
+        .filter(|p| p.is_file())
+        .unwrap_or_else(|| "route".into());
+    std::process::Command::new(route)
         .args(["print", "-4"])
         .creation_flags(CREATE_NO_WINDOW)
         .output()
@@ -582,6 +589,17 @@ fn parse_ssdp(text: &str) -> Option<SsdpReply> {
     (gateway && r.location.to_ascii_lowercase().starts_with("http://")).then_some(r)
 }
 
+/// The most routers whose answers are kept from one search.
+const MAX_ROUTERS: usize = 4;
+
+/// True if an SSDP answer's LOCATION is on the device that sent it: a
+/// device may only point us at itself.
+fn location_is_on(location: &str, from: IpAddr) -> bool {
+    parse_http_url(location)
+        .and_then(|(host, _, _)| host.parse::<Ipv4Addr>().ok())
+        .is_some_and(|ip| IpAddr::V4(ip) == from)
+}
+
 /// Searches the LAN for internet gateways. Returns their answers, waiting
 /// a little after the first in case there are more.
 fn ssdp_discover(local: Ipv4Addr, deadline: Instant) -> Result<Vec<SsdpReply>, String> {
@@ -604,9 +622,11 @@ fn ssdp_discover(local: Ipv4Addr, deadline: Instant) -> Result<Vec<SsdpReply>, S
             next_send = now + SSDP_RESEND;
         }
         match s.recv_from(&mut buf) {
-            Ok((n, _)) => {
-                if let Some(r) = parse_ssdp(&String::from_utf8_lossy(&buf[..n])) {
-                    if !found.iter().any(|f| f.location == r.location) {
+            Ok((n, from)) => {
+                let reply = parse_ssdp(&String::from_utf8_lossy(&buf[..n]))
+                    .filter(|r| location_is_on(&r.location, from.ip()));
+                if let Some(r) = reply {
+                    if found.len() < MAX_ROUTERS && !found.iter().any(|f| f.location == r.location) {
                         found.push(r);
                         first_at.get_or_insert(now);
                     }
@@ -675,7 +695,10 @@ fn map_via_location(
         return Err(format!("the router's description gave HTTP {status}"));
     }
     let desc = String::from_utf8_lossy(&body);
-    let services = wan_services(&desc, location);
+    let mut services = wan_services(&desc, location);
+    // Control calls go only to the device that gave the description.
+    let host = parse_http_url(location).map(|u| u.0);
+    services.retain(|(_, ctl)| parse_http_url(ctl).map(|u| u.0) == host);
     if services.is_empty() {
         return Err("the router has no WAN connection service".into());
     }
@@ -843,7 +866,7 @@ fn parse_http_url(url: &str) -> Option<(String, u16, String)> {
 
 /// `rel` made absolute against `base` (both from a device description).
 fn join_url(base: &str, rel: &str) -> String {
-    if rel.len() >= 7 && rel[..7].eq_ignore_ascii_case("http://") {
+    if rel.get(..7).is_some_and(|s| s.eq_ignore_ascii_case("http://")) {
         return rel.to_string();
     }
     let Some((host, port, path)) = parse_http_url(base) else {
@@ -955,11 +978,11 @@ fn http(
 ) -> Result<(u16, Vec<u8>), String> {
     let (host, port, path) =
         parse_http_url(url).ok_or_else(|| format!("not an http URL: {url}"))?;
-    let addr = (host.as_str(), port)
-        .to_socket_addrs()
-        .ok()
-        .and_then(|mut it| it.find(SocketAddr::is_ipv4))
-        .ok_or_else(|| format!("could not find {host}"))?;
+    // Only an address, never a name: a name would be looked up in DNS,
+    // which ignores the deadline and reaches past the LAN. Routers give
+    // their address in these URLs.
+    let ip: Ipv4Addr = host.parse().map_err(|_| format!("not an IPv4 address: {host}"))?;
+    let addr = SocketAddr::from((ip, port));
     let timed_out = || "the router stopped answering".to_string();
     let mut stream = TcpStream::connect_timeout(&addr, left(deadline).ok_or_else(timed_out)?)
         .map_err(|e| format!("could not reach the router: {e}"))?;
@@ -1023,8 +1046,11 @@ fn elements<'a>(xml: &'a str, name: &str) -> Vec<&'a str> {
             out.push("");
             continue;
         }
-        // Find the matching close tag.
+        // Find the matching close tag. If there is none, no later opening
+        // tag has one either: stop, rather than scan the rest again for
+        // each of them.
         let mut search = at;
+        let mut closed = false;
         while let Some(c) = xml[search..].find("</").map(|i| search + i) {
             let Some(cgt) = xml[c..].find('>').map(|i| c + i) else {
                 return out;
@@ -1032,9 +1058,13 @@ fn elements<'a>(xml: &'a str, name: &str) -> Vec<&'a str> {
             if local_name_is(&xml[c + 2..cgt], name) {
                 out.push(&xml[at..c]);
                 at = cgt + 1;
+                closed = true;
                 break;
             }
             search = cgt + 1;
+        }
+        if !closed {
+            return out;
         }
     }
     out
@@ -1340,6 +1370,34 @@ Persistent Routes:
         assert_eq!(join_url(base, "http://10.0.0.2/x"), "http://10.0.0.2/x");
     }
 
+    /// A control URL from the router's description whose seventh byte is
+    /// inside a multi-byte character: `rel[..7]` panicked.
+    #[test]
+    fn control_url_with_multibyte_text() {
+        let base = "http://10.0.0.1:5000/dev/desc.xml";
+        assert_eq!(join_url(base, "ctl/ééé"), "http://10.0.0.1:5000/dev/ctl/ééé");
+        assert_eq!(join_url(base, "ééééé"), "http://10.0.0.1:5000/dev/ééééé");
+        let desc = "<service><serviceType>urn:x:service:WANIPConnection:1</serviceType>\
+                    <controlURL>/ééé</controlURL></service>\
+                    <service><serviceType>urn:x:service:WANIPConnection:1</serviceType>\
+                    <controlURL>中中中</controlURL></service>";
+        assert_eq!(wan_services(desc, base).len(), 2);
+    }
+
+    /// Many opening tags and no closing one: each opening tag scanned the
+    /// rest of the document for its close (quadratic: minutes of CPU for
+    /// a description of the largest size read).
+    #[test]
+    fn unclosed_tags_are_read_in_linear_time() {
+        let n = (MAX_HTTP / 13) - 10;
+        let desc = format!("{}{}", "<service>".repeat(n), "</a>".repeat(n));
+        assert!(desc.len() <= MAX_HTTP);
+        let start = Instant::now();
+        assert!(wan_services(&desc, "http://10.0.0.1/").is_empty());
+        assert!(elements(&desc, "service").is_empty());
+        assert!(start.elapsed() < Duration::from_secs(2), "{:?}", start.elapsed());
+    }
+
     #[test]
     fn soap_responses() {
         let ok = r#"<?xml version="1.0"?>
@@ -1608,6 +1666,422 @@ Persistent Routes:
         assert!(e.contains("stopped answering"), "{e}");
         assert!(start.elapsed() < Duration::from_secs(2));
         drop(listener);
+    }
+
+    /// The OS routing table is read (no packets are sent): the full-path
+    /// route.exe runs and its output parses.
+    #[test]
+    #[cfg(windows)]
+    fn route_table_reads() {
+        let gws = os_default_gateways(Ipv4Addr::new(192, 168, 1, 20));
+        assert!(gws.iter().all(|g| !g.is_unspecified()), "{gws:?}");
+    }
+
+    /// URLs from the LAN name an address; a name is refused before any
+    /// lookup (a DNS lookup would ignore the deadline).
+    #[test]
+    fn http_refuses_host_names() {
+        let start = Instant::now();
+        let e = http("http://localhost:1/x", "GET", &[], b"", start + Duration::from_secs(5)).unwrap_err();
+        assert!(e.contains("not an IPv4 address"), "{e}");
+        assert!(start.elapsed() < Duration::from_millis(100));
+    }
+
+    /// An SSDP answer may only point at the device that sent it.
+    #[test]
+    fn ssdp_location_must_be_the_sender() {
+        let lan = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1));
+        assert!(location_is_on("http://192.168.1.1:5000/rootDesc.xml", lan));
+        assert!(!location_is_on("http://192.168.1.2:5000/rootDesc.xml", lan));
+        assert!(!location_is_on("http://router.lan/rootDesc.xml", lan));
+        assert!(!location_is_on("http://203.0.113.5/x", lan));
+    }
+
+    /// Serves one canned answer per connection, made by `answer` from the
+    /// request's first line, on 127.0.0.1, for `connections` connections
+    /// or 30 seconds. An answer of `None` holds the connection open
+    /// without a word, for `hold`.
+    fn canned_router(
+        connections: usize,
+        hold: Duration,
+        mut answer: impl FnMut(&str) -> Option<Vec<u8>> + Send + 'static,
+    ) -> Canned {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let location = format!("http://{}/rootDesc.xml", listener.local_addr().unwrap());
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stopped = stop.clone();
+        let t = std::thread::spawn(move || {
+            let end = Instant::now() + Duration::from_secs(30);
+            let mut served = 0;
+            while served < connections
+                && Instant::now() < end
+                && !stopped.load(std::sync::atomic::Ordering::Relaxed)
+            {
+                let Ok((mut s, _)) = listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(1));
+                    continue;
+                };
+                served += 1;
+                let _ = s.set_nonblocking(false);
+                let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut data = Vec::new();
+                let mut b = [0u8; 2048];
+                // The request: its head and the body its Content-Length gives.
+                loop {
+                    let Ok(n) = s.read(&mut b) else { break };
+                    if n == 0 {
+                        break;
+                    }
+                    data.extend_from_slice(&b[..n]);
+                    if let Some(e) = find(&data, b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&data[..e]).into_owned();
+                        let len: usize = head
+                            .lines()
+                            .find_map(|l| l.strip_prefix("Content-Length: "))
+                            .map_or(0, |v| v.trim().parse().unwrap_or(0));
+                        if data.len() >= e + 4 + len {
+                            break;
+                        }
+                    }
+                }
+                let first = String::from_utf8_lossy(&data).lines().next().unwrap_or("").to_string();
+                match answer(&first) {
+                    Some(reply) => {
+                        let _ = s.write_all(&reply);
+                    }
+                    None => std::thread::sleep(hold),
+                }
+            }
+        });
+        Canned { location, stop, thread: Some(t) }
+    }
+
+    /// A [`canned_router`]; stops serving when dropped.
+    struct Canned {
+        location: String,
+        stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        thread: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl Drop for Canned {
+        fn drop(&mut self) {
+            self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            if let Some(t) = self.thread.take() {
+                let _ = t.join();
+            }
+        }
+    }
+
+    /// A router (or a device answering for it) that says anything at all:
+    /// random and mutated descriptions, SOAP answers and HTTP framing,
+    /// chunked or not, truncated, oversized, slow. Mapping must fail or
+    /// succeed within its deadline, never panic, and only ever call the
+    /// device that answered.
+    #[test]
+    fn fuzz_upnp_against_a_hostile_router() {
+        struct Rng(u64);
+        impl Rng {
+            fn next(&mut self) -> u64 {
+                self.0 ^= self.0 << 13;
+                self.0 ^= self.0 >> 7;
+                self.0 ^= self.0 << 17;
+                self.0
+            }
+            fn below(&mut self, n: u64) -> u64 {
+                self.next() % n.max(1)
+            }
+        }
+        fn mutate(rng: &mut Rng, mut b: Vec<u8>) -> Vec<u8> {
+            if rng.below(2) == 0 {
+                return b;
+            }
+            for _ in 0..1 + rng.below(4) {
+                match rng.below(7) {
+                    0 if !b.is_empty() => {
+                        let at = rng.below(b.len() as u64) as usize;
+                        b[at] = rng.next() as u8;
+                    }
+                    1 => b.truncate(rng.below(b.len() as u64 + 1) as usize),
+                    2 if !b.is_empty() => {
+                        // Repeat a slice: nested and unclosed tags.
+                        let at = rng.below(b.len() as u64) as usize;
+                        let len = (rng.below(40) as usize).min(b.len() - at);
+                        let piece = b[at..at + len].to_vec();
+                        for _ in 0..rng.below(50) {
+                            b.splice(at..at, piece.iter().copied());
+                        }
+                    }
+                    3 => {
+                        let at = rng.below(b.len() as u64 + 1) as usize;
+                        let junk = ["<", "</", ">", "</service>", "<service>", "&amp;", "é", "\u{0}", "\r\n", "<URLBase>http://10.9.9.9/</URLBase>", "<controlURL>http://10.9.9.9/c</controlURL>", "<controlURL>http://name.invalid/c</controlURL>"];
+                        let j = junk[rng.below(junk.len() as u64) as usize];
+                        b.splice(at..at, j.bytes());
+                    }
+                    _ => {}
+                }
+            }
+            b
+        }
+        fn frame(rng: &mut Rng, status: &str, body: &[u8]) -> Vec<u8> {
+            let mut r = format!("HTTP/1.1 {status}\r\nContent-Type: text/xml\r\n").into_bytes();
+            match rng.below(5) {
+                0 => {
+                    r.extend_from_slice(b"Transfer-Encoding: chunked\r\n\r\n");
+                    let mut at = 0;
+                    while at < body.len() {
+                        let n = (1 + rng.below(700) as usize).min(body.len() - at);
+                        let size = match rng.below(12) {
+                            0 => "FFFFFFFF".to_string(),
+                            1 => "zz".to_string(),
+                            2 => format!("{:x}", n + 5),
+                            _ => format!("{n:x}"),
+                        };
+                        r.extend_from_slice(format!("{size}\r\n").as_bytes());
+                        r.extend_from_slice(&body[at..at + n]);
+                        r.extend_from_slice(b"\r\n");
+                        at += n;
+                    }
+                    if rng.below(4) != 0 {
+                        r.extend_from_slice(b"0\r\n\r\n");
+                    }
+                }
+                1 => r.extend_from_slice(format!("Content-Length: {}\r\n\r\n", rng.next()).as_bytes()),
+                2 => {
+                    r.extend_from_slice(b"\r\n");
+                    r.extend_from_slice(body);
+                }
+                _ => {
+                    let len = if rng.below(6) == 0 { body.len() + rng.below(100) as usize } else { body.len() };
+                    r.extend_from_slice(format!("Content-Length: {len}\r\n\r\n").as_bytes());
+                    r.extend_from_slice(body);
+                }
+            }
+            r
+        }
+
+        let ip_answer = |ip: &str| {
+            format!("<?xml version=\"1.0\"?><s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\"><s:Body><u:GetExternalIPAddressResponse xmlns:u=\"urn:schemas-upnp-org:service:WANIPConnection:1\"><NewExternalIPAddress>{ip}</NewExternalIPAddress></u:GetExternalIPAddressResponse></s:Body></s:Envelope>")
+        };
+        let fault = |code: &str| {
+            format!("<s:Envelope><s:Body><s:Fault><detail><UPnPError><errorCode>{code}</errorCode><errorDescription>é&amp;</errorDescription></UPnPError></detail></s:Fault></s:Body></s:Envelope>")
+        };
+
+        let rounds = 120;
+        let mut rng = Rng(0xF00D_FACE_CAFE_BEEF);
+        let mut outcomes = [0u32; 2];
+        let start = Instant::now();
+        for _ in 0..rounds {
+            let mut r = Rng(rng.next());
+            let server = canned_router(8, Duration::from_millis(400), move |first| {
+                if r.below(25) == 0 {
+                    return None; // silent
+                }
+                let (status, body) = if first.starts_with("GET") {
+                    ("200 OK", mutate(&mut r, ROUTER_DESC.as_bytes().to_vec()))
+                } else if r.below(3) == 0 {
+                    let code = ["718", "725", "x", "4294967296"][r.below(4) as usize];
+                    ("500 Internal Server Error", mutate(&mut r, fault(code).into_bytes()))
+                } else {
+                    let ip = ["203.0.113.9", "10.0.0.1", "999.1.1.1", "", "203.0.113.9 "][r.below(5) as usize];
+                    ("200 OK", mutate(&mut r, ip_answer(ip).into_bytes()))
+                };
+                let status = if r.below(20) == 0 { "banana" } else { status };
+                if r.below(30) == 0 {
+                    return Some((0..r.below(5000)).map(|_| r.next() as u8).collect());
+                }
+                Some(frame(&mut r, status, &body))
+            });
+            let local = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 50123);
+            let t = Instant::now();
+            let deadline = t + Duration::from_millis(250);
+            let result = map_via_location(&server.location, local, 3600, deadline);
+            assert!(t.elapsed() < Duration::from_millis(1250), "took {:?}", t.elapsed());
+            if let Ok(m) = &result {
+                assert!(is_public(*m.external.ip()), "{m:?}");
+            }
+            outcomes[result.is_ok() as usize] += 1;
+            drop(server);
+        }
+        println!("{rounds} hostile routers: {} mapped, {} failed, {:.1} s", outcomes[1], outcomes[0], start.elapsed().as_secs_f32());
+        assert!(outcomes[1] > 0, "the fuzz never got as far as a mapping");
+    }
+
+    /// Random and mutated input to every parser the LAN can reach: SSDP,
+    /// HTTP framing and chunks, XML, SOAP faults, URLs, NAT-PMP and PCP
+    /// replies, and the route tables (which the LAN cannot write, but are
+    /// fuzzed alike). No panic, and bounded output.
+    #[test]
+    fn fuzz_router_parsers() {
+        let mut x = 0x0DDB_A11C_AFE5_EED5u64;
+        let mut next = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        let seeds: [&[u8]; 8] = [
+            b"HTTP/1.1 200 OK\r\nST: urn:schemas-upnp-org:service:WANIPConnection:1\r\nLOCATION: http://192.168.1.1:5000/rootDesc.xml\r\nSERVER: x\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n3;x=y\r\nabc\r\n0\r\n\r\n",
+            b"HTTP/1.0 500 Oops\r\nContent-Length: 12\r\n\r\nhello world!",
+            ROUTER_DESC.as_bytes(),
+            DSL_DESC.as_bytes(),
+            b"<s:Fault><detail><UPnPError><errorCode>718</errorCode><errorDescription>A&amp;B</errorDescription></UPnPError></detail></s:Fault>",
+            b" 0.0.0.0          0.0.0.0      192.168.1.1     192.168.1.20     25\n0.0.0.0 0.0.0.0 10.0.0.1 10.0.0.2 1\n",
+            b"Iface\tDestination\tGateway\tFlags\neth0\t00000000\t0101A8C0\t0003\n",
+        ];
+        let nonce = [7u8; 12];
+        let mut found = 0usize;
+        for i in 0..12_000 {
+            let mut b = seeds[i % seeds.len()].to_vec();
+            for _ in 0..next() % 6 {
+                match next() % 5 {
+                    0 if !b.is_empty() => {
+                        let at = (next() % b.len() as u64) as usize;
+                        b[at] = next() as u8;
+                    }
+                    1 => b.truncate((next() % (b.len() as u64 + 1)) as usize),
+                    2 => {
+                        let at = (next() % (b.len() as u64 + 1)) as usize;
+                        let bits: [&[u8]; 8] = [b"<", b"</", b">", b"\r\n", "é".as_bytes(), b"FFFFFFFF\r\n", b":", b"/"];
+                        let j = bits[(next() % 8) as usize];
+                        b.splice(at..at, j.iter().copied());
+                    }
+                    3 => b = (0..next() % 200).map(|_| next() as u8).collect(),
+                    _ => {}
+                }
+            }
+            let text = String::from_utf8_lossy(&b);
+            found += parse_ssdp(&text).is_some() as usize;
+            let _ = location_is_on(&text, IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1)));
+            for eof in [false, true] {
+                if let Ok(Some((_, body))) = parse_http_response(&b, eof) {
+                    assert!(body.len() <= b.len());
+                }
+            }
+            if let Ok(Some(body)) = decode_chunked(&b) {
+                assert!(body.len() <= MAX_HTTP);
+            }
+            let services = wan_services(&text, "http://192.168.1.1:5000/a/b.xml");
+            found += services.len();
+            for (_, ctl) in &services {
+                let _ = parse_http_url(ctl);
+            }
+            let _ = parse_soap_fault(500, &text);
+            let _ = elements(&text, "service");
+            let _ = unescape(&text);
+            let _ = parse_http_url(&text);
+            let _ = join_url(&text, &text);
+            let _ = join_url("http://10.0.0.1:5000/dev/desc.xml", &text);
+            let _ = parse_natpmp_external(&b);
+            let _ = parse_natpmp_map(&b, 50123);
+            let _ = parse_pcp_map(&b, &nonce);
+            let _ = parse_route_print(&text, Ipv4Addr::new(192, 168, 1, 20));
+            let _ = parse_proc_net_route(&text);
+        }
+        assert!(found > 100, "{found}");
+    }
+
+    /// A NAT-PMP or PCP gateway that answers every request with random
+    /// or mutated replies: the mapping succeeds or fails within its
+    /// deadline, never panics, and never reports a private address.
+    #[test]
+    fn fuzz_natpmp_against_a_lying_gateway() {
+        let mut x = 0xBADC_0FFE_E0DD_F00Du64;
+        let mut next = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        let mut results = [0u32; 2];
+        for _ in 0..24 {
+            let s = UdpSocket::bind("127.0.0.1:0").unwrap();
+            s.set_read_timeout(Some(Duration::from_millis(20))).unwrap();
+            let SocketAddr::V4(gw) = s.local_addr().unwrap() else { unreachable!() };
+            let seed = next();
+            let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let stopped = stop.clone();
+            let t = std::thread::spawn(move || {
+                let mut x = seed | 1;
+                let mut next = move || {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    x
+                };
+                let mut buf = [0u8; 1100];
+                while !stopped.load(std::sync::atomic::Ordering::Relaxed) {
+                    let Ok((n, from)) = s.recv_from(&mut buf) else { continue };
+                    let req = buf[..n].to_vec();
+                    let mut r: Vec<u8> = match (req.first(), req.get(1)) {
+                        (Some(0), Some(0)) if next() % 3 == 0 => vec![2, 0x80, 0, 1, 0, 0, 0, 0],
+                        (Some(0), Some(0)) => vec![0, 128, 0, (next() % 2) as u8, 0, 0, 0, 1, 203, 0, 113, next() as u8],
+                        (Some(0), Some(1)) => {
+                            let mut r = vec![0, 129, 0, (next() % 3 == 0) as u8, 0, 0, 0, 1];
+                            r.extend_from_slice(&req[4..6]);
+                            r.extend_from_slice(&(next() as u16).to_be_bytes());
+                            r.extend_from_slice(&(next() as u32).to_be_bytes());
+                            r
+                        }
+                        (Some(2), _) => {
+                            let mut r = req.clone();
+                            r.resize(60, 0);
+                            r[1] = 0x81;
+                            r[3] = (next() % 4 == 0) as u8;
+                            r[56..60].copy_from_slice(&(next() as u32).to_be_bytes());
+                            r
+                        }
+                        _ => (0..next() % 80).map(|_| next() as u8).collect(),
+                    };
+                    for _ in 0..next() % 3 {
+                        if r.is_empty() {
+                            break;
+                        }
+                        let at = (next() % r.len() as u64) as usize;
+                        match next() % 3 {
+                            0 => r[at] = next() as u8,
+                            1 => r.truncate(at),
+                            _ => r.extend((0..next() % 40).map(|_| next() as u8)),
+                        }
+                    }
+                    let _ = s.send_to(&r, from);
+                }
+            });
+            let local = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 50123);
+            let start = Instant::now();
+            let r = natpmp_map(local, &[gw], 3600, start + Duration::from_millis(200));
+            assert!(start.elapsed() < Duration::from_millis(1200), "{:?}", start.elapsed());
+            if let Ok(m) = &r {
+                assert!(is_public(*m.external.ip()), "{m:?}");
+                match &m.how {
+                    How::NatPmp { gateway, .. } | How::Pcp { gateway, .. } => assert_eq!(*gateway, gw),
+                    How::Upnp { .. } => panic!("not a NAT-PMP mapping"),
+                }
+            }
+            results[r.is_ok() as usize] += 1;
+            if let Ok(m) = r {
+                m.remove();
+            }
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            t.join().unwrap();
+        }
+        assert!(results[1] > 0 && results[0] > 0, "{results:?}");
+    }
+
+    /// A description whose control URL names another device: that device
+    /// is not called.
+    #[test]
+    fn control_url_on_another_device_is_not_called() {
+        let desc = ROUTER_DESC.replace("<controlURL>/ctl/IPConn", "<controlURL>http://10.9.9.9/ctl/IPConn");
+        let server = canned_router(1, Duration::ZERO, move |_| {
+            Some(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{desc}", desc.len()).into_bytes())
+        });
+        let local = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 50123);
+        let start = Instant::now();
+        let e = map_via_location(&server.location, local, 3600, start + Duration::from_secs(5)).unwrap_err();
+        assert!(e.contains("no WAN connection service"), "{e}");
+        assert!(start.elapsed() < Duration::from_secs(1));
     }
 
     // ------------------------------------------------ fake NAT-PMP router
