@@ -4,6 +4,7 @@ pub mod audio;
 pub mod controls;
 pub mod firstrun;
 pub mod game;
+pub mod moves;
 pub mod overlay;
 pub mod png;
 pub mod script;

@@ -27,6 +27,20 @@ fn all_characters_is_on_by_default_and_saved() {
     assert!(!back.game.unlock_all);
 }
 
+#[test]
+fn move_lists_are_on_by_default_and_saved() {
+    assert!(Settings::default().game.move_lists);
+    let dir = std::env::temp_dir().join(format!("cfgame-moves-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let p = dir.join("cfgame.toml");
+    let mut s = Settings::default();
+    s.game.move_lists = false;
+    s.save(&p).unwrap();
+    let (back, notices) = Settings::load(&p);
+    assert!(notices.is_empty(), "{notices:?}");
+    assert!(!back.game.move_lists);
+}
+
 /// With every character unlocked, R on a "?" box at character select picks
 /// a secret fighter, which it does not do locked.
 #[test]
@@ -53,4 +67,37 @@ fn r_on_a_question_box_picks_a_secret_fighter_when_unlocked() {
     };
     assert_ne!(run(true, true), run(true, false), "unlocked: R picks a secret fighter");
     assert_ne!(run(true, true), run(false, true), "R picks differently unlocked than locked");
+}
+
+/// The side bars learn the fighters from the game's RAM: nothing before a
+/// fight; in one, the fighters picked (Frosty against the CPU's Dr. Kiln;
+/// Boogerman, picked with R on a "?" box).
+#[test]
+#[ignore]
+fn the_fighters_in_a_fight_are_read_from_ram() {
+    let path = std::env::var("CF_ROM").expect("set CF_ROM to your Clay Fighter ROM");
+    let run = |presses: &[(u64, u16)]| {
+        let mut m = n64rt::Machine::boot(n64rom::Rom::open(path.as_ref()).unwrap()).unwrap();
+        let mut jit = cfjit::Jit::chained();
+        jit.precompile(&mut m.bus, m.entry);
+        let mut before = None;
+        for f in 0..2600u64 {
+            apply(&mut m.bus.rdram, &UNLOCK_ALL);
+            let mut p = [n64rt::PadState::default(); 4];
+            p[0].buttons = presses.iter().filter(|(at, _)| (*at..at + 4).contains(&f)).map(|(_, b)| b).fold(0, |a, b| a | b);
+            m.run_frame_with(p, &mut jit);
+            if f == 1300 {
+                before = Some(cfgame::moves::fighters_now(&m.bus.rdram));
+            }
+        }
+        (before.unwrap(), cfgame::moves::fighters_now(&m.bus.rdram))
+    };
+    let start = 0x1000;
+    let (before, frosty) = run(&[(1000, start), (1200, start), (1400, start)]);
+    assert_eq!(before, [None, None], "no fighters at the menus");
+    assert_eq!(frosty, [Some(0), Some(4)], "Frosty against Dr. Kiln");
+    let (dd, r) = (0x0400, 0x0010);
+    let (_, boogerman) = run(&[(1000, start), (1200, start), (1400, dd), (1440, dd), (1480, r), (1520, start)]);
+    assert_eq!(boogerman[0], Some(3), "Boogerman");
+    assert!(cfgame::moves::fighter(3).is_some_and(|f| f.name == "Boogerman"));
 }

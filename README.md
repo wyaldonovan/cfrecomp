@@ -60,6 +60,14 @@ at character select, put the cursor on a "?" box and press R to cycle
 through the secret fighters (Boogerman, High Five, Earthworm Jim, Sumo
 Santa).
 
+**Move lists** (Game page, on by default): in a fight, each fighter's moves
+fill the black bar on its player's side of a widescreen window: specials,
+supers, Claytalities, throws and taunts, with inputs as arrows (→ toward the
+opponent) and that player's own buttons. The fighters are read from the
+game's memory; the move data (`crates/cfgame/src/moves.toml`) was compiled
+from MKKomplete's Sculptor's Cut list. Its arrows use Noto Sans Math (OFL,
+`crates/cfgame/fonts`).
+
 **Controls**, rebindable per player in the menu (click a control, then press
 a key or gamepad button; Esc cancels and always opens the menu):
 

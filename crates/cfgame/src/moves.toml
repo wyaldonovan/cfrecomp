@@ -1,0 +1,450 @@
+# Every fighter's moves in Clay Fighter: Sculptor's Cut, shown in the side
+# bars during a fight (see moves.rs). Facts compiled from MKKomplete's
+# Sculptor's Cut list (icemantraveler.github.io/mkksg); nothing from the ROM.
+#
+# `id` is the fighter number the game keeps in RAM. Each move is
+# [name, input] or [name, input, note]. Inputs, facing right (F = toward
+# the opponent, B = away):
+#   directions  U UF F DF D DB B UB
+#   hold-F      hold a direction (charge)    hold-P  hold a button
+#   P K         any punch / any kick
+#   WP FP BP    weak / medium / strong punch (N64: B, C-left, C-up)
+#   WK FK BK    weak / medium / strong kick  (N64: A, C-down, C-right)
+#   L R Z       the N64 buttons
+#   F+P together, FP/BP either, a comma between steps.
+
+[[fighter]]
+id = 0
+name = "Bad Mr. Frosty"
+special = [
+  ["Snowball", "hold-B, F+P"],
+  ["Ice Pick", "D DF F P"],
+  ["Ice Bash", "D DB B P"],
+  ["Blizzard Kick", "F D F K"],
+  ["Jumping Ice Pick", "D D FP", "overhead"],
+]
+super = [
+  ["Snow Plow", "D DF F, D DF F K"],
+  ["Hurricane Flurry", "F DF D DB B, F K"],
+  ["Frozen Frenzy", "D DB B, B DB D DF F K"],
+]
+claytality = [
+  ["Snowcone Squeeze", "B D D F L", "close"],
+  ["Torso Kick", "F D B B", "close"],
+  ["Ice Smash", "D B D B D", "close"],
+  ["Kicked Off The Island", "D B F D FP", "close"],
+  ["Top Hat Smash", "F D F BP", "close"],
+]
+other = [
+  ["Toss", "B/F+BP", "close"],
+  ["Snowcone Hold", "F+FP", "close"],
+  ["Foot Stomp", "B+BK"],
+  ["Taunts", "Z+WK, Z+FK"],
+]
+
+[[fighter]]
+id = 1
+name = "Blob"
+special = [
+  ["Buzzsaw", "hold-B, F+P"],
+  ["Cannon Shot", "D DB B P"],
+  ["Police Brutality", "B D B P"],
+  ["Knock You Out", "F D F P"],
+  ["Plane Dive", "F DF D DB B K"],
+  ["Jumping Chomp", "D D FP", "overhead"],
+]
+super = [
+  ["Super Lunge Flurry", "D DF F, D DF F P"],
+  ["Kamikaze Bombardment", "D DB B, D DB B P"],
+  ["Spinning Axe", "D DB B, D DB B K"],
+]
+claytality = [
+  ["Meat Grinder", "D D D L", "close"],
+  ["Hammer Swing", "D DF F R", "close"],
+  ["Bomb Blast", "B D F R", "close, tap"],
+  ["Tank Attack", "D D B F BP", "outside sweep"],
+  ["Inflate", "D D F D BP", "sweep"],
+  ["Hammer Smash", "D D F FP", "close"],
+]
+other = [
+  ["Eat & Spit", "B/F+FP/BP", "close"],
+  ["Taunts", "Z+WK, Z+FK"],
+]
+
+[[fighter]]
+id = 2
+name = "Bonker"
+special = [
+  ["Get 'Em, Fifi", "D DF F P"],
+  ["Ferris Wheel", "D DF F K"],
+  ["Merry-Go-Clown", "D DB B K"],
+  ["Mallet Punch", "D D FP", "overhead"],
+]
+super = [
+  ["Horde-O'-Fifis", "D DF F, D DF F P"],
+  ["Welcome To The Big Top", "D DF F, D DF F K"],
+  ["Twirly Bird", "D DB B, D DB B K"],
+]
+claytality = [
+  ["Head Butt", "F F F", "close"],
+  ["Seesaw Launch", "F B B F", "close"],
+  ["Cannon", "D D D D", "close"],
+  ["Exploding Barrel", "F D F", "sweep"],
+]
+other = [
+  ["Toss", "B/F+FP/BP", "close"],
+  ["Taunt", "Z"],
+]
+
+[[fighter]]
+id = 3
+name = "Boogerman"
+special = [
+  ["Loogie", "D DF F P"],
+  ["Fart Slide", "D DB B K", "also in air"],
+  ["Boogie Flip Kick", "hold-D, B+K"],
+  ["Jumping Punch", "D D FP", "overhead"],
+]
+super = [
+  ["Mega Burp", "D DF F, D DF F P"],
+  ["Spinning Cape", "D DB B, D DB B P", "block low"],
+  ["Boogie Up Spin", "D DB B, D DB B K"],
+]
+claytality = [
+  ["Belch", "D D D R", "close"],
+  ["Pass Out", "D F D L", "close"],
+  ["Rocket Blast", "F B D B F L", "close"],
+  ["Flame Blast", "D D B B F F R", "sweep"],
+  ["Flip Kick", "B F D D R", "close"],
+]
+other = [
+  ["Squeeze", "F+FP", "close"],
+  ["Belly Bash", "F+BP", "close"],
+  ["Back Toss", "B+BP", "close"],
+  ["Splash", "D+BP", "forward jump"],
+  ["Taunt", "Z+WK"],
+]
+
+[[fighter]]
+id = 4
+name = "Dr. Kiln"
+special = [
+  ["Glasses of Heat", "D DF F P"],
+  ["Defibrillator Dance", "F D F P"],
+  ["Propeller Push", "D DF F K"],
+  ["Jumping Kick", "D D FK", "overhead"],
+]
+super = [
+  ["Rapid Fire", "D DF F, D DF F P"],
+  ["The Doctor Is In", "D DF F, D DF F K"],
+]
+claytality = [
+  ["Torso Chop", "F F F", "close"],
+  ["Kicked Off The Island", "D F B F", "close"],
+  ["Squeeze", "D D D", "just outside sweep"],
+  ["X-Ray Machine", "B D D F", "outside sweep"],
+]
+other = [
+  ["Claw Throw", "F+BP", "close"],
+  ["Taunt", "Z"],
+]
+
+[[fighter]]
+id = 5
+name = "Earthworm Jim"
+special = [
+  ["Blast 'Em", "D DF F P"],
+  ["Eat Cow!", "F D F P"],
+  ["Tumbleworm Kick Thrust", "D DF F K"],
+  ["Whoa, Nellie!", "D D K"],
+  ["Earthworm Elbow Charge", "D DB B P"],
+  ["Jumping Head", "D D FP", "overhead"],
+]
+super = [
+  ["Mega Blast", "D DF F, D DF F P"],
+  ["Rising Air Combo", "D DB B, D DB B P"],
+  ["Super Rising Uppercuts", "D DF F, D DF F K"],
+  ["Worm Propeller", "D DB B, D DB B K"],
+]
+claytality = [
+  ["Torso Uppercut", "B DB D DF F R", "close"],
+  ["Squish", "B F F F R", "close"],
+  ["Upper Off The Island", "D D B F R", "close"],
+  ["Head Inflation", "D F B B L", "close"],
+  ["Cow Drop", "D D D WP, WK", "one slide away"],
+]
+other = [
+  ["Head Slap", "F+FP", "close"],
+  ["Head Toss", "F+BP", "close"],
+  ["Nut Punch", "DF+BP"],
+  ["Eat Dirt!", "D+BK", "jumping"],
+  ["Taunts", "Z+K", "try each kick"],
+]
+
+[[fighter]]
+id = 6
+name = "High Five"
+special = [
+  ["Peace, Man!", "D DF F P"],
+  ["Knuckle Sandwich", "F D F P", "anti-air"],
+  ["Hand Spin", "D DB B P"],
+  ["Five Finger Discount", "B D B WK"],
+]
+super = [
+  ["So Long, Sucker!", "D DF F, D DF F P"],
+]
+claytality = []
+other = [
+  ["Taunt", "Z"],
+]
+
+[[fighter]]
+id = 8
+name = "Houngan"
+special = [
+  ["Chickenball", "D DF F P"],
+  ["Voodoo Walk", "B F P"],
+  ["Running Smash", "hold-B, F+K"],
+  ["Voodoo Glide", "D DB B K", "also in air"],
+  ["Flying Kicks", "F D F K"],
+  ["Air Dive", "D D K", "in a jump"],
+  ["Jumping Smack", "D D FP", "overhead"],
+]
+super = [
+  ["Chicken Lickin'", "D DF F, D DF F P"],
+  ["Voodoo Spin Kicks", "D DB B, D DB B K"],
+  ["Graveyard Shift", "F DF D DB B P"],
+]
+claytality = [
+  ["Chicken Transformation", "D DF F, F DF D", "sweep, roll"],
+  ["Voodoo Doll", "B DB D DF F L", "half screen"],
+  ["Hands of the Dead", "D D F B R", "sweep"],
+]
+other = [
+  ["Spin Throw", "F+BP", "close"],
+  ["Doll Attack", "F+BK", "close"],
+  ["Taunts", "Z+WK, Z+FK"],
+]
+
+[[fighter]]
+id = 9
+name = "Ickybod Clay"
+special = [
+  ["Gourd Toss", "D DF F P"],
+  ["Boo-Hoo-Ken", "F D F P"],
+  ["Teleport", "B D B K"],
+  ["Jumping Punch", "D D FP", "overhead"],
+]
+super = [
+  ["Frightmare", "D DF F, D DF F P"],
+  ["Ghostly Bash II", "D DB B, D DB B P"],
+  ["Raise The Dead", "D DF F, D DF F K"],
+]
+claytality = [
+  ["Vortex Spin", "D D F F", "outside sweep"],
+  ["Let's Party", "F B F B F", "sweep"],
+]
+other = [
+  ["Spin Throw", "B/F+FP/BP"],
+  ["Taunt", "Z"],
+]
+
+[[fighter]]
+id = 10
+name = "Kung Pow"
+special = [
+  ["Monkey Nunchucks", "D DF F P"],
+  ["Crane Technique", "D DB B P"],
+  ["Chop Suey Spin Kicks", "D DF F K"],
+  ["Egg Fu Young", "F D F K"],
+  ["Pu Pu Platter Pan Crawl", "F D B K"],
+  ["Jumping Punch", "D D FP", "overhead"],
+]
+super = [
+  ["Fu Manchu Air Knives", "D DF F, D DF F P", "in air"],
+  ["Lo Mein Turbine Kicks", "D DB B, D DB B K"],
+  ["Pork Fried Rice Kicks", "D DF F, D DF F K"],
+]
+claytality = [
+  ["Chop Suey", "D D F F", "close"],
+  ["100ft Drop", "D D D", "sweep"],
+  ["Clay Chop", "F F F", "sweep"],
+  ["Pan Catch", "F D B D", "outside sweep"],
+]
+other = [
+  ["Kung Fu Grip", "F+FP/BP", "close"],
+  ["Illusion Kick", "F+BK"],
+  ["Dive Kick", "D+BK", "in a jump"],
+  ["Taunts", "Z+WK, Z+FK, Z+BK"],
+]
+
+[[fighter]]
+id = 11
+name = "Lady Liberty"
+special = [
+  ["Crown of Flames", "D DF F P"],
+  ["Torch Strike", "D DF F K"],
+  ["Liberty Bell", "F D F P", "close"],
+  ["Freedom Fling", "F D F K", "close"],
+  ["Jumping Torch", "D D FP", "overhead"],
+]
+super = [
+  ["Bombs Away", "D DF F, D DF F P", "close"],
+  ["Liberation Declaration", "D DF F, D DF F K"],
+  ["Torches of Freedom", "D DB B, D DB B P"],
+]
+claytality = [
+  ["Torso Kick", "B DB D DF F R", "close"],
+  ["Kicked Off The Island", "D D B F R", "close"],
+  ["Strafing Bombs", "D D D WK", "one slide away"],
+  ["Liberty Bells", "D D WK WP BP", "one slide away"],
+]
+other = [
+  ["Toss", "B/F+BP", "close"],
+  ["Triple Headbutt", "F+FP", "close"],
+  ["Butt Kick", "DF+FK"],
+  ["Slide Kick", "DF+BK"],
+  ["Taunts", "Z+K", "try each kick"],
+]
+
+[[fighter]]
+id = 12
+name = "Lockjaw Pooch"
+special = [
+  ["Spiked Collar Toss", "D DF F P"],
+  ["Hot Dog", "F D DF P"],
+  ["Doggie Copter", "D DB B K"],
+  ["Jumping Bite", "D D FP", "overhead"],
+]
+super = [
+  ["Fangs of Fear", "D DF F, D DF F P"],
+  ["Dog Rush", "D DF F, D DF F K"],
+  ["Killer Claws", "D DB B, D DB B P", "close"],
+]
+claytality = [
+  ["Kicked Off The Island", "D D B F R", "close"],
+  ["Torso Kick", "B DB D DF F R", "close"],
+  ["Truck Call", "D D D B F R", "one slide away"],
+  ["Dirt Kicker", "D D F B D WK", "a slide and two steps away"],
+]
+other = [
+  ["Lick", "F+FP/BP", "close"],
+  ["Back Toss", "B+FP/BP", "close"],
+  ["Tail Flick", "F+FK/BK", "close"],
+  ["Dog Slide", "DF+BK"],
+  ["Taunts", "Z+WK, Z+D+FK"],
+]
+
+[[fighter]]
+id = 13
+name = "Sumo Santa"
+special = [
+  ["Christmas Gift Toss", "D DF F P"],
+  ["Belly Launcher", "F D F P"],
+  ["Sumo Splash", "hold-D, F+P"],
+  ["Kringle Crush", "B, F+P"],
+  ["Flabbalanche", "F D B K"],
+  ["Rolling Kick", "hold-B, F+K"],
+  ["Jumping Cane", "D D FP", "overhead"],
+]
+super = [
+  ["Rolling Blubber", "D DF F, D DF F P"],
+  ["Air Blubber Bike Kick", "D DF F, D DF F K"],
+  ["Sumo Stomp", "B B F F K"],
+]
+claytality = [
+  ["Double Vision", "B B F B", "sweep"],
+  ["Double Vision Launch", "D D B F", "sweep"],
+  ["Atomic Drop", "D D D F B D", "sweep"],
+]
+other = [
+  ["Stocking Attack", "F+BP", "close"],
+  ["Belly Toss", "F+BK", "close"],
+  ["Double Cane", "P", "in air"],
+  ["Taunt", "Z+WK"],
+]
+
+[[fighter]]
+id = 14
+name = "Taffy"
+special = [
+  ["Jelly Roll Low", "hold-B, F+FP"],
+  ["Jelly Roll High", "hold-B, F+BP"],
+  ["Gumball", "D DF F P"],
+  ["Bouncing Gumball", "F D B K", "WK low, BK high"],
+  ["Taffy Twist", "D DB B P", "also in air"],
+  ["Jumping Double Punch", "D D FP", "overhead"],
+]
+super = [
+  ["Super Twist", "D DB B, D DB B P"],
+  ["Sugar Rush Kicks", "D D B B K"],
+  ["Bubble Gun", "hold-P, K"],
+]
+claytality = [
+  ["Taffy Twins", "D DF F R", "close"],
+  ["Gumball", "D D F F R", "sweep"],
+  ["Gumball Shot", "B F B F", "sweep"],
+  ["Roll", "D D F B F", "a slide and two steps away"],
+]
+other = [
+  ["Taffy Hold", "F+K", "close"],
+  ["Back Toss", "B+P", "close"],
+  ["Push Kick", "DF+BK"],
+  ["Belly Grab Taunt", "Z+K"],
+]
+
+[[fighter]]
+id = 15
+name = "T-Hoppy"
+special = [
+  ["Jackrabbit", "F D F P"],
+  ["Dash Punch", "hold-B, F+P"],
+  ["Shock Arm", "B DB D DF F FP", "throws if close"],
+  ["Bunny Bash", "F F WP/WK"],
+  ["Power Slam", "D DF F FK/BK", "close"],
+  ["Hydraulic Kick", "B D B K"],
+  ["Hoppy Stomp", "hold-D, F+K"],
+  ["Jumping Chop", "D D FP", "overhead"],
+]
+super = [
+  ["Jackrabbit Overdrive", "D DF F, D DF F P"],
+  ["Julienned Carrots", "D DB B, D DB B P"],
+  ["Hash and Bash", "D DF F, D DF F K", "close"],
+]
+claytality = [
+  ["Stomp", "F F F F", "close"],
+  ["Hocus Pocus", "B F D B F D", "sweep"],
+  ["Carrot", "F DF D DB B, F DF D DB B, F DF D DB B", "sweep"],
+]
+other = [
+  ["Overhand", "F+BP", "close"],
+  ["Taunt", "Z+WP", "can hit"],
+]
+
+[[fighter]]
+id = 16
+name = "Zappa Yow Yow Boyz"
+special = [
+  ["Zappa Snappa Fofo", "D DF F P"],
+  ["Zappa Snappa Gling", "D DF F K"],
+  ["Zappa Flip Kick", "F D F K"],
+  ["Zappa Twirl High", "hold-B, F+P"],
+  ["Zappa Twirl Low", "hold-B, F+K"],
+  ["Dash Bash", "F B F P"],
+]
+super = [
+  ["Zappa Zipper Twister", "D DF F, D DF F P"],
+  ["Zapp Attack Dive", "D DB B, D DB B P"],
+  ["Trio Toss", "B DB D DF F, B DB D DF F P"],
+]
+claytality = [
+  ["Torso Smash", "D D F D F FP", "close"],
+  ["Kettle Drop", "D D D D WP", "one slide away"],
+  ["Kicked Off The Island", "F D F BP", "close"],
+  ["Let's Rumble", "F F F F F F BK", "close"],
+]
+other = [
+  ["Triple Spin Toss", "F+BP", "close"],
+  ["Back Toss", "B+BP", "close"],
+  ["Taunts", "Z+WP, Z+FP"],
+]

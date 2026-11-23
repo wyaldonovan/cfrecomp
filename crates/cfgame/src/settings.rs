@@ -147,11 +147,13 @@ impl Default for Text {
 pub struct Game {
     /// Every secret fighter selectable from the start.
     pub unlock_all: bool,
+    /// Each fighter's moves in the side bars during a fight.
+    pub move_lists: bool,
 }
 
 impl Default for Game {
     fn default() -> Self {
-        Game { unlock_all: true }
+        Game { unlock_all: true, move_lists: true }
     }
 }
 
@@ -259,8 +261,9 @@ impl Settings {
             }
         }
         if let Some(g) = section(&t, "game", n) {
-            unknown(g, "game", &["unlock_all"], n);
+            unknown(g, "game", &["unlock_all", "move_lists"], n);
             field(g, "game", "unlock_all", &mut s.game.unlock_all, |_| true, n);
+            field(g, "game", "move_lists", &mut s.game.move_lists, |_| true, n);
         }
         if let Some(x) = section(&t, "text", n) {
             unknown(x, "text", &["replace"], n);

@@ -144,6 +144,11 @@ struct App {
     settings_path: PathBuf,
     menu: Menu,
     egui_ctx: egui::Context,
+    /// Each player's fighter in the fight now (for the move list bars).
+    fighters: [Option<u8>; 2],
+    /// Whether each player's gamepad is connected (the bars name its buttons).
+    bar_pads: [bool; 2],
+    bar_cache: [crate::moves::BarCache; 2],
     egui_state: Option<egui_winit::State>,
     /// The last game frame's picture, shown under the menu.
     last: Option<(ViSnapshot, Vec<u8>)>,
@@ -349,6 +354,10 @@ impl App {
     fn frame(&mut self) {
         let (gamepads, pressed) = self.gamepads();
         let c = &self.settings.controls;
+        self.bar_pads = [0, 1].map(|p| c.players[p].pad.is_some_and(|id| gamepads.iter().any(|(g, _)| *g == id)));
+        if !matches!(self.stage, Stage::Playing { .. }) {
+            self.fighters = [None; 2];
+        }
         self.menu.set_live([0, 1].map(|p| crate::controls::live_input(c, &self.held, &gamepads, p)));
         match &mut self.stage {
             Stage::NeedRom { problem } => {
@@ -396,6 +405,7 @@ impl App {
             crate::game::apply(&mut machine.bus.rdram, &crate::game::UNLOCK_ALL);
         }
         let out = machine.run_frame_with(pads, exec.as_mut());
+        self.fighters = crate::moves::fighters_now(&machine.bus.rdram);
         self.audio.push(&out.samples, out.sample_rate);
         self.draw(Some(&out), Ui::None);
         self.last = Some((out.vi, out.fb));
@@ -438,7 +448,12 @@ impl App {
             }
         }
         let mut action = None;
-        let show = !matches!(ui, Ui::None);
+        let bars = if self.settings.game.move_lists && self.fighters.iter().any(Option::is_some) {
+            crate::moves::bars((w, h), self.settings.video.aspect == Aspect::Stretch)
+        } else {
+            None
+        };
+        let show = !matches!(ui, Ui::None) || bars.is_some();
         if let (true, Some(state), Some(window)) = (show, self.egui_state.as_mut(), self.window.as_ref()) {
             // Larger windows get a larger menu.
             let ppp = window.scale_factor() as f32;
@@ -446,11 +461,23 @@ impl App {
             let raw = state.take_egui_input(window);
             let settings = &self.settings;
             let menu = &mut self.menu;
-            let full = self.egui_ctx.run(raw, |ctx| match &ui {
-                Ui::Menu => action = menu.ui(ctx, settings),
-                Ui::FirstRun(problem) => choose = first_run_ui(ctx, problem.as_deref()),
-                Ui::Building(done, total) => building_ui(ctx, *done, *total),
-                Ui::None => {}
+            let (fighters, bar_pads, cache) = (self.fighters, self.bar_pads, &mut self.bar_cache);
+            let full = self.egui_ctx.run(raw, |ctx| {
+                if let Some(rects) = bars {
+                    let ppp = ctx.pixels_per_point();
+                    for p in 0..2 {
+                        let (Some(f), (x, y, bw, bh)) = (fighters[p].and_then(crate::moves::fighter), rects[p]) else { continue };
+                        let rect = egui::Rect::from_min_size(egui::pos2(x as f32 / ppp, y as f32 / ppp), egui::vec2(bw as f32 / ppp, bh as f32 / ppp));
+                        let buttons = crate::moves::Buttons::for_player(&settings.controls, p, bar_pads[p]);
+                        crate::moves::paint(ctx, rect, f, &buttons, &mut cache[p]);
+                    }
+                }
+                match &ui {
+                    Ui::Menu => action = menu.ui(ctx, settings),
+                    Ui::FirstRun(problem) => choose = first_run_ui(ctx, problem.as_deref()),
+                    Ui::Building(done, total) => building_ui(ctx, *done, *total),
+                    Ui::None => {}
+                }
             });
             state.handle_platform_output(window, full.platform_output);
             let jobs = self.egui_ctx.tessellate(full.shapes, full.pixels_per_point);
@@ -627,7 +654,14 @@ pub fn run(opts: Options) -> Result<(), String> {
         scale_override: opts.scale_override,
         settings_path: opts.settings_path,
         menu: Menu::new(opts.notices),
-        egui_ctx: egui::Context::default(),
+        egui_ctx: {
+            let ctx = egui::Context::default();
+            crate::moves::install_fonts(&ctx);
+            ctx
+        },
+        fighters: [None; 2],
+        bar_pads: [false; 2],
+        bar_cache: Default::default(),
         egui_state: None,
         last: None,
         quit: false,
