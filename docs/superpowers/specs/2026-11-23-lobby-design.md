@@ -76,8 +76,10 @@ players.
 
 - Each game makes a secp256k1 key on first use, kept in `cfgame.toml`
   (it identifies the player to the relays; nothing else).
-- Relays *(my call)*: `wss://relay.damus.io`, `wss://nos.lol`,
-  `wss://relay.primal.net`, `wss://offchain.pub`; the game talks to all of
+- Relays *(my call)*: `wss://nos.lol`, `wss://relay.primal.net`,
+  `wss://offchain.pub`, `wss://relay.nostr.net` (relay.damus.io was the
+  first choice but refused our connections with HTTP 503 in the live
+  check); the game talks to all of
   them at once and merges what they say, so one relay down changes
   nothing. A list in the settings file can replace them.
 - Only the known good USA ROM dump (which the game already recognises)

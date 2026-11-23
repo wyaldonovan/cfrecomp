@@ -14,7 +14,7 @@
 
 - Rust 1.88, never upgraded; resolver 3; new crates MIT/Apache/BSD/zlib only; Windows-only game.
 - Nothing from the ROM in the repository or the package.
-- Relays: `wss://relay.damus.io`, `wss://nos.lol`, `wss://relay.primal.net`, `wss://offchain.pub`, replaceable by a list in the settings file.
+- Relays: `wss://nos.lol`, `wss://relay.primal.net`, `wss://offchain.pub`, `wss://relay.nostr.net` (live check: relay.damus.io refused with HTTP 503), replaceable by a list in the settings file.
 - Presence: kind 30078, tag `d` = `clayfighter-sc-lobby`, tag `t` = the build ID (`env!("CFGAME_BUILD")`), NIP-40 `expiration` now + 120 s, sent on opening and every 60 s and on status change; status `gone` on leaving.
 - Signals: kind 21078 (ephemeral), tag `p` = recipient, content NIP-44 v2 encrypted JSON.
 - Names: 3 to 16 printable characters; shown with `#` + first 4 hex digits of the public key.
