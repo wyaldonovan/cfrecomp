@@ -13,6 +13,7 @@ pub enum Page {
     Controls,
     Text,
     Game,
+    Online,
 }
 
 #[derive(Debug, Clone)]
@@ -20,6 +21,14 @@ pub enum MenuAction {
     Resume,
     Changed(Settings),
     Quit,
+    /// Online: host a match.
+    Host,
+    /// Online: join with this code.
+    Join(String),
+    /// Online: the same two players again.
+    Rematch,
+    /// Online: leave (or cancel) and play offline.
+    LeaveOnline,
 }
 
 pub struct Menu {
@@ -35,13 +44,17 @@ pub struct Menu {
     player: usize,
     /// The connected gamepads: gilrs id and name.
     gamepads: Vec<(usize, String)>,
+    /// What the Online page shows.
+    online: crate::lobby::View,
+    /// The join code being typed or pasted.
+    join_text: String,
     /// What each player's controller sends the game now, and from what.
     live: [String; 2],
 }
 
 impl Menu {
     pub fn new(load_notices: Vec<String>) -> Menu {
-        Menu { open: false, page: Page::Main, waiting_for: None, notice: None, load_notices, player: 0, gamepads: Vec::new(), live: Default::default() }
+        Menu { open: false, page: Page::Main, waiting_for: None, notice: None, load_notices, player: 0, gamepads: Vec::new(), live: Default::default(), online: crate::lobby::View::Off, join_text: String::new() }
     }
 
     pub fn page(&self) -> Page {
@@ -65,6 +78,18 @@ impl Menu {
     /// `controls::live_input`), shown on the controls page.
     pub fn set_live(&mut self, live: [String; 2]) {
         self.live = live;
+    }
+
+    /// The online lobby's state, for the Online page.
+    pub fn set_online(&mut self, v: crate::lobby::View) {
+        self.online = v;
+    }
+
+    /// Opens the menu on the Online page (a session just ended).
+    pub fn show_online(&mut self) {
+        self.open = true;
+        self.page = Page::Online;
+        self.waiting_for = None;
     }
 
     /// Shows a message under the menu (a save that failed, say).
@@ -127,6 +152,7 @@ impl Menu {
                         ui.checkbox(&mut s.game.move_lists, "Move lists in the side bars");
                         ui.label("In a fight, each fighter's moves fill the black bar on its player's side (a window wider than the picture, Bars aspect).");
                     }
+                    Page::Online => action = self.online_page(ui, &mut s),
                     Page::Text => {
                         ui.checkbox(&mut s.text.replace, "Sharp text");
                         ui.label("Redraws the game's lettering from a vector font at full resolution.");
@@ -159,7 +185,10 @@ impl Menu {
             if ui.button("Resume").clicked() {
                 action = Some(MenuAction::Resume);
             }
-            for (label, page) in [("Video", Page::Video), ("Audio", Page::Audio), ("Controls", Page::Controls), ("Text", Page::Text), ("Game", Page::Game)] {
+            if matches!(self.online, crate::lobby::View::Playing { .. }) {
+                ui.label("Online: the match keeps running while this menu is open.");
+            }
+            for (label, page) in [("Online", Page::Online), ("Video", Page::Video), ("Audio", Page::Audio), ("Controls", Page::Controls), ("Text", Page::Text), ("Game", Page::Game)] {
                 if ui.button(label).clicked() {
                     self.page = page;
                     self.notice = None;
@@ -169,6 +198,92 @@ impl Menu {
                 action = Some(MenuAction::Quit);
             }
         });
+        action
+    }
+
+    fn online_page(&mut self, ui: &mut egui::Ui, s: &mut Settings) -> Option<MenuAction> {
+        use crate::lobby::View;
+        let mut action = None;
+        let gold = egui::Color32::from_rgb(255, 210, 90);
+        match self.online.clone() {
+            View::Off => {
+                ui.label("Play someone over the internet. One player hosts and sends the code (in Discord, say); the other pastes it here. The host is player 1. The game restarts from the beginning for both.");
+                ui.add_space(6.0);
+                if ui.button("Host a match").clicked() {
+                    action = Some(MenuAction::Host);
+                }
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.add(egui::TextEdit::singleline(&mut self.join_text).hint_text("Paste the join code").desired_width(300.0));
+                    if ui.button("Join").clicked() {
+                        action = Some(MenuAction::Join(self.join_text.trim().to_string()));
+                    }
+                });
+                ui.add_space(6.0);
+                ui.add(egui::Slider::new(&mut s.online.input_delay, 0..=4).text("Input delay (frames)"));
+                ui.small("More delay hides more lag; less feels quicker. Each player picks their own.");
+            }
+            View::Preparing => {
+                ui.label("Finding your address on the internet...");
+                if ui.button("Cancel").clicked() {
+                    action = Some(MenuAction::LeaveOnline);
+                }
+            }
+            View::Hosting { code, note, status } => {
+                ui.label("Send this code to the other player:");
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new(&code).monospace().size(18.0).color(gold));
+                    if ui.button("Copy").clicked() {
+                        ui.ctx().copy_text(code.clone());
+                    }
+                });
+                if let Some(n) = note {
+                    ui.small(n);
+                }
+                ui.label(status);
+                if ui.button("Cancel").clicked() {
+                    action = Some(MenuAction::LeaveOnline);
+                }
+            }
+            View::Joining { status } => {
+                ui.label(status);
+                if ui.button("Cancel").clicked() {
+                    action = Some(MenuAction::LeaveOnline);
+                }
+            }
+            View::Playing { role, ping } => {
+                let me = match role {
+                    crate::online::Role::Host => "player 1",
+                    crate::online::Role::Join => "player 2",
+                };
+                let ping = ping.map(|p| format!(", ping {p} ms")).unwrap_or_default();
+                ui.label(egui::RichText::new(format!("Online as {me}{ping}")).color(gold));
+                ui.label("Nobody can pause an online match: it keeps running while this menu is open, and your controller does nothing until you close it.");
+                if ui.button("Leave match").clicked() {
+                    action = Some(MenuAction::LeaveOnline);
+                }
+            }
+            View::Ended { message, can_rematch } => {
+                ui.label(message);
+                ui.horizontal(|ui| {
+                    if can_rematch && ui.button("Rematch").clicked() {
+                        action = Some(MenuAction::Rematch);
+                    }
+                    if ui.button("Play offline").clicked() {
+                        action = Some(MenuAction::LeaveOnline);
+                    }
+                });
+                if can_rematch {
+                    ui.small("Rematch reconnects with the same code; the other player presses Rematch too.");
+                }
+            }
+            View::Failed { message } => {
+                ui.colored_label(gold, message);
+                if ui.button("OK").clicked() {
+                    action = Some(MenuAction::LeaveOnline);
+                }
+            }
+        }
         action
     }
 

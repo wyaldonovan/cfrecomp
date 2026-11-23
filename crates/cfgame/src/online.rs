@@ -42,10 +42,11 @@ impl NetPad {
 /// caught within half a second.
 pub const CHECK_EVERY: i32 = 30;
 
-/// Whether a fight is on (both fighters known, see `moves`): the game's
-/// own pause, Start, is refused online then.
+/// Whether a fight is on (the combat scene, see `moves::in_combat`): the
+/// game's own pause, Start, is refused online then. Back at character
+/// select after a match it works again, to pick for the rematch.
 pub fn fighting(m: &Machine) -> bool {
-    crate::moves::fighters_now(&m.bus.rdram).iter().all(Option::is_some)
+    crate::moves::in_combat(&m.bus.rdram)
 }
 
 /// One online frame: both controllers plugged in, every character unlocked

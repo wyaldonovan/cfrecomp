@@ -149,6 +149,10 @@ struct App {
     /// Whether each player's gamepad is connected (the bars name its buttons).
     bar_pads: [bool; 2],
     bar_cache: [crate::moves::BarCache; 2],
+    /// Online play: hosting, joining, the running session, its end.
+    lobby: crate::lobby::Lobby,
+    /// The machine just after power-on: online sessions start from it.
+    power_on: Option<n64rt::Snapshot>,
     egui_state: Option<egui_winit::State>,
     /// The last game frame's picture, shown under the menu.
     last: Option<(ViSnapshot, Vec<u8>)>,
@@ -293,6 +297,7 @@ impl App {
             self.apply_video(&s.video);
         }
         self.audio.volume = s.audio.volume as f32 / 100.0;
+        self.lobby.set_input_delay(s.online.input_delay as usize);
         if let Some(gpu) = self.gpu.as_mut() {
             gpu.renderer.set_text_replacement(s.text.replace);
         }
@@ -307,6 +312,22 @@ impl App {
             Some(MenuAction::Resume) => self.menu.toggle(),
             Some(MenuAction::Quit) => self.quit = true,
             Some(MenuAction::Changed(s)) => self.apply(s),
+            Some(MenuAction::Host) => {
+                if self.playing() {
+                    self.lobby.host();
+                } else {
+                    self.menu.say("Load your ROM first.".into());
+                }
+            }
+            Some(MenuAction::Join(code)) => {
+                if !self.playing() {
+                    self.menu.say("Load your ROM first.".into());
+                } else if let Err(e) = self.lobby.join(&code) {
+                    self.menu.say(e);
+                }
+            }
+            Some(MenuAction::Rematch) => self.lobby.rematch(),
+            Some(MenuAction::LeaveOnline) => self.lobby.cancel(),
             None => {}
         }
     }
@@ -321,6 +342,8 @@ impl App {
                 return;
             }
         };
+        self.lobby.cancel();
+        self.lobby.set_rom(rom.identity());
         let mut machine = match Machine::boot(rom) {
             Ok(m) => m,
             Err(e) => {
@@ -328,6 +351,7 @@ impl App {
                 return;
             }
         };
+        self.power_on = Some(machine.snapshot());
         if chosen {
             self.settings.rom = Some(path);
             if let Err(e) = self.settings.save(&self.settings_path) {
@@ -386,15 +410,31 @@ impl App {
             }
             Stage::Playing { .. } => {}
         }
-        if self.menu.open {
-            // Paused: no game frames, no sound; a gamepad button can rebind.
-            if self.menu.waiting_for().is_some() {
-                if let Some(b) = pressed.into_iter().next() {
-                    let mut s = self.settings.clone();
-                    let a = self.menu.capture(Input::Pad(b), &mut s);
-                    self.act(a);
-                }
+        if self.menu.open && self.menu.waiting_for().is_some() {
+            // A gamepad button can rebind.
+            if let Some(b) = pressed.into_iter().next() {
+                let mut s = self.settings.clone();
+                let a = self.menu.capture(Input::Pad(b), &mut s);
+                self.act(a);
             }
+        }
+        if self.lobby.poll().is_some() {
+            // A session started: both games begin again from power-on.
+            if let (Stage::Playing { machine, .. }, Some(p)) = (&mut self.stage, &self.power_on) {
+                machine.restore(p);
+            }
+            if self.menu.open {
+                self.menu.toggle();
+            }
+            self.keys.clear();
+        }
+        self.menu.set_online(self.lobby.view());
+        if self.lobby.playing() {
+            self.online_frame(&gamepads);
+            return;
+        }
+        if self.menu.open {
+            // Paused offline: no game frames, no sound.
             self.draw(None, Ui::Menu);
             return;
         }
@@ -409,6 +449,37 @@ impl App {
         self.audio.push(&out.samples, out.sample_rate);
         self.draw(Some(&out), Ui::None);
         self.last = Some((out.vi, out.fb));
+    }
+
+    /// One online frame: never paused (the menu over it sends no input),
+    /// this player's controller as player 1's controls say, whatever side
+    /// they play.
+    fn online_frame(&mut self, gamepads: &[(usize, GamepadState)]) {
+        let local: crate::online::NetPad =
+            if self.menu.open { Default::default() } else { pads(&self.settings.controls, &self.keys, gamepads).0[0].into() };
+        let Stage::Playing { machine, exec } = &mut self.stage else { return };
+        let Some(session) = self.lobby.session() else { return };
+        let t = session.tick(local, machine, exec.as_mut());
+        if t.out.is_some() {
+            self.fighters = crate::moves::fighters_now(&machine.bus.rdram);
+        }
+        if let Some(end) = t.ended {
+            eprintln!("cfgame: {}", end.message());
+            self.lobby.end(end);
+            self.menu.set_online(self.lobby.view());
+            self.menu.show_online();
+        }
+        let ui = if self.menu.open { Ui::Menu } else { Ui::None };
+        match t.out {
+            Some(out) => {
+                self.audio.push(&out.samples, out.sample_rate);
+                self.draw(Some(&out), ui);
+                self.last = Some((out.vi, out.fb));
+            }
+            None => {
+                self.draw(None, ui);
+            }
+        }
     }
 
     /// Presents a new game frame, or the last one, with `ui` drawn over it.
@@ -641,6 +712,11 @@ impl ApplicationHandler for App {
 /// Runs the game in a window until it is closed.
 pub fn run(opts: Options) -> Result<(), String> {
     let el = EventLoop::new().map_err(|e| e.to_string())?;
+    let lobby = crate::lobby::Lobby::new(
+        netplay::Hello { protocol: netplay::PROTOCOL, build: env!("CARGO_PKG_VERSION").into(), rom: [0; 32], key: 0 },
+        opts.settings.online.input_delay as usize,
+        opts.settings_path.parent().map(|p| p.to_path_buf()).unwrap_or_default(),
+    );
     let mut app = App {
         rom_arg: opts.rom,
         stage: Stage::NeedRom { problem: None },
@@ -662,6 +738,8 @@ pub fn run(opts: Options) -> Result<(), String> {
         fighters: [None; 2],
         bar_pads: [false; 2],
         bar_cache: Default::default(),
+        lobby,
+        power_on: None,
         egui_state: None,
         last: None,
         quit: false,

@@ -72,6 +72,11 @@ impl Lobby {
         Lobby { state: State::Off, hello, input_delay, report_dir }
     }
 
+    /// The ROM this game runs (checked against the other player's).
+    pub fn set_rom(&mut self, rom: [u8; 32]) {
+        self.hello.rom = rom;
+    }
+
     pub fn set_input_delay(&mut self, frames: usize) {
         self.input_delay = frames;
     }

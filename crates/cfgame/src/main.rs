@@ -13,6 +13,10 @@
 //! screenshots (the window follows the Text setting instead). `--unlock-all`
 //! makes every secret fighter selectable (the window follows the Game setting).
 //!
+//! Online: `--host [--loopback]` or `--join <code>` with `--script` plays
+//! the script against another instance, each side its own player's part,
+//! and prints checksums to compare (`--delay <frames>`, default 2).
+//!
 //! Engines: the recompiler by default; `--interpret` runs the reference
 //! interpreter, `--verify` checks every recompiled block against it.
 
@@ -40,6 +44,14 @@ struct Args {
     dump_glyphs: Option<String>,
     sharp_text: bool,
     unlock_all: bool,
+    /// `--host` / `--join <code>`: play the script online against another
+    /// instance (each side plays its own player's part of the script).
+    host: bool,
+    join: Option<String>,
+    /// `--loopback`: host on 127.0.0.1 only (two instances on one PC).
+    loopback: bool,
+    /// `--delay <frames>`: online input delay.
+    delay: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -65,6 +77,10 @@ fn parse_args() -> Result<Args, String> {
         dump_glyphs: None,
         sharp_text: false,
         unlock_all: false,
+        host: false,
+        join: None,
+        loopback: false,
+        delay: 2,
     };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
@@ -87,6 +103,10 @@ fn parse_args() -> Result<Args, String> {
             "--dump-glyphs" => a.dump_glyphs = Some(val()?),
             "--sharp-text" => a.sharp_text = true,
             "--unlock-all" => a.unlock_all = true,
+            "--host" => a.host = true,
+            "--join" => a.join = Some(val()?),
+            "--loopback" => a.loopback = true,
+            "--delay" => a.delay = val()?.parse().map_err(|e| format!("--delay: {e}"))?,
             "--scale" => {
                 let k: u32 = val()?.parse().map_err(|e| format!("--scale: {e}"))?;
                 if !(1..=render::MAX_SCALE).contains(&k) {
@@ -172,6 +192,7 @@ fn main() -> ExitCode {
              it may be a bad or modified dump, and online play will refuse it"
         );
     }
+    let rom_id = rom.identity();
     let mut m = match Machine::boot(rom) {
         Ok(m) => m,
         Err(e) => {
@@ -190,6 +211,9 @@ fn main() -> ExitCode {
         Engine::Verify => Box::new(cfjit::Verify::new()),
     };
     let compile_secs = compile_started.elapsed().as_secs_f64();
+    if args.host || args.join.is_some() {
+        return online(&args, &mut m, exec.as_mut(), rom_id);
+    }
     if let Some(s) = &args.script {
         m.bus.pif.present = s.ports();
     }
@@ -371,4 +395,89 @@ impl GlyphDump {
         std::fs::write(format!("{dir}/index.txt"), index)?;
         Ok(self.seen.len())
     }
+}
+
+/// Headless online play against another instance: connects (printing the
+/// join code when hosting), then plays this side's part of the script for
+/// its length, printing the checksum every 100 frames of the confirmed
+/// timeline so two instances can be compared.
+fn online(args: &Args, m: &mut Machine, exec: &mut dyn Executor, rom: [u8; 32]) -> ExitCode {
+    use cfgame::lobby::{Lobby, View};
+    use std::io::Write;
+    use std::time::{Duration, Instant};
+    let Some(script) = &args.script else {
+        eprintln!("cfgame: --host and --join need --script");
+        return ExitCode::from(2);
+    };
+    let hello = netplay::Hello { protocol: netplay::PROTOCOL, build: env!("CARGO_PKG_VERSION").into(), rom, key: 0 };
+    let mut lobby = Lobby::new(hello, args.delay, std::env::current_dir().unwrap_or_default());
+    if let Some(code) = &args.join {
+        if let Err(e) = lobby.join(code) {
+            eprintln!("cfgame: {e}");
+            return ExitCode::from(1);
+        }
+    } else if args.loopback {
+        lobby.host_with(|| {
+            let s = netplay::bind_any().map_err(|e| e.to_string())?;
+            let here = std::net::SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, s.local_addr().map_err(|e| e.to_string())?.port());
+            Ok((s, netplay::JoinCode { public: here, lan: here, key: netplay::random_key() }, None))
+        });
+    } else {
+        lobby.host();
+    }
+    let started = Instant::now();
+    let mut shown = false;
+    let role = loop {
+        if let Some(r) = lobby.poll() {
+            break r;
+        }
+        match lobby.view() {
+            View::Hosting { code, note, .. } if !shown => {
+                println!("join code: {code}");
+                if let Some(n) = note {
+                    println!("{n}");
+                }
+                let _ = std::io::stdout().flush();
+                shown = true;
+            }
+            View::Failed { message } => {
+                eprintln!("cfgame: {message}");
+                return ExitCode::from(1);
+            }
+            _ => {}
+        }
+        if started.elapsed() > Duration::from_secs(120) {
+            eprintln!("cfgame: nobody joined within two minutes");
+            return ExitCode::from(1);
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    println!("connected as {role:?}");
+    let session = lobby.session().expect("a session");
+    session.trace = Some(Default::default());
+    let goal = script.length();
+    // Keep going a while past the goal so the other side can finish too.
+    let linger = goal + 240;
+    while m.frame < linger {
+        let local: cfgame::online::NetPad = script.pads(m.frame)[role.player()].into();
+        let t = session.tick(local, m, exec);
+        if let Some(end) = t.ended {
+            if m.frame < goal {
+                eprintln!("cfgame: {}", end.message());
+                return ExitCode::from(1);
+            }
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    session.leave();
+    let trace = session.trace.take().unwrap_or_default();
+    for f in (100..goal).step_by(100) {
+        match trace.get(&f) {
+            Some(c) => println!("frame {f} checksum {c:032x}"),
+            None => println!("frame {f} not run"),
+        }
+    }
+    println!("ping {:?} ms", session.ping_ms());
+    ExitCode::SUCCESS
 }

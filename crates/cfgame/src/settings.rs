@@ -20,6 +20,7 @@ pub struct Settings {
     pub audio: Audio,
     pub controls: Controls,
     pub text: Text,
+    pub online: Online,
     pub game: Game,
 }
 
@@ -131,6 +132,20 @@ fn player(v: &Value, p: usize, into: &mut PlayerControls, n: &mut Vec<String>) {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
+pub struct Online {
+    /// Frames each player's input waits before it takes effect online
+    /// (0 to 4): more hides more lag, less feels quicker.
+    pub input_delay: u8,
+}
+
+impl Default for Online {
+    fn default() -> Self {
+        Online { input_delay: 2 }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Text {
     /// Redraw the game's text from a sharp font.
     pub replace: bool,
@@ -220,7 +235,7 @@ impl Settings {
             }
         };
         let n = &mut notices;
-        unknown(&t, "", &["rom", "video", "audio", "controls", "text", "game"], n);
+        unknown(&t, "", &["rom", "video", "audio", "controls", "text", "game", "online"], n);
         field(&t, "", "rom", &mut s.rom, |_| true, n);
         if let Some(v) = section(&t, "video", n) {
             unknown(v, "video", &["scale", "aspect", "filter", "vsync", "window"], n);
@@ -264,6 +279,10 @@ impl Settings {
             unknown(g, "game", &["unlock_all", "move_lists"], n);
             field(g, "game", "unlock_all", &mut s.game.unlock_all, |_| true, n);
             field(g, "game", "move_lists", &mut s.game.move_lists, |_| true, n);
+        }
+        if let Some(o) = section(&t, "online", n) {
+            unknown(o, "online", &["input_delay"], n);
+            field(o, "online", "input_delay", &mut s.online.input_delay, |d| *d <= 4, n);
         }
         if let Some(x) = section(&t, "text", n) {
             unknown(x, "text", &["replace"], n);

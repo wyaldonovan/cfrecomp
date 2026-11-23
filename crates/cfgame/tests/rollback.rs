@@ -174,3 +174,31 @@ fn start_cannot_pause_a_fight_online() {
     assert_ne!(pressed_offline, plain_offline, "offline, Start pauses the fight");
     assert_eq!(pressed_online, plain, "online, Start does nothing in a fight");
 }
+
+/// After a match the game goes back to character select, where Start picks
+/// a fighter: online, Start works again there, and a second fight (the
+/// rematch) starts.
+#[test]
+#[ignore]
+fn a_rematch_after_the_fight_works_online() {
+    use cfgame::online::{fighting, step, NetPad};
+    let s = vs_match();
+    let (mut m, mut jit) = boot(&s);
+    let mut fought = false;
+    for f in 0..s.length() {
+        step(&mut m, &mut jit, net_pads(&s, f));
+        fought |= fighting(&m);
+    }
+    assert!(fought, "the scripted match had a fight");
+    assert!(!fighting(&m), "back at character select after the match");
+    // Both pick (Start), then wait for the second fight.
+    let start = |f: u64, at: u64| if (at..at + 4).contains(&f) { n64types::buttons::START } else { 0 };
+    let mut f = s.length();
+    let first = f;
+    while !fighting(&m) {
+        let p = [NetPad { buttons: start(f, first + 60), ..Default::default() }, NetPad { buttons: start(f, first + 160), ..Default::default() }];
+        step(&mut m, &mut jit, p);
+        f += 1;
+        assert!(f < first + 3000, "no second fight");
+    }
+}

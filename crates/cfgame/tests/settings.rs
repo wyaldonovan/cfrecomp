@@ -215,3 +215,21 @@ fn an_unknown_pad_button_binding_is_dropped() {
     assert!(!back.controls.players[0].bindings.iter().any(|(_, i)| *i == Input::Pad("Unknown".into())));
     assert_eq!(back.controls, Settings::default().controls);
 }
+
+/// Online input delay: 2 frames unless set, kept when saved, and a value
+/// past 4 falls back with a notice.
+#[test]
+fn online_input_delay_defaults_saves_and_checks() {
+    assert_eq!(Settings::default().online.input_delay, 2);
+    let p = temp("online", None);
+    let mut s = Settings::default();
+    s.online.input_delay = 3;
+    s.save(&p).unwrap();
+    let (back, notices) = Settings::load(&p);
+    assert!(notices.is_empty(), "{notices:?}");
+    assert_eq!(back.online.input_delay, 3);
+    let p = temp("badonline", Some("[online]\ninput_delay = 9\n"));
+    let (s, notices) = Settings::load(&p);
+    assert_eq!(s.online.input_delay, 2);
+    assert!(notices.iter().any(|n| n.contains("online.input_delay")), "{notices:?}");
+}

@@ -11,9 +11,23 @@ use std::sync::OnceLock;
 /// fight, the fighter's number from the moment its stage loads.
 pub const FIGHTER_ADDR: [usize; 2] = [0x0D6543, 0x0D654F];
 
-/// The fighter numbers in a fight now, or `None` for a player with none.
+/// The game keeps the code address of the scene it is running here: the
+/// combat scene's from the arena's introduction to the win screen, another
+/// at the menus and character select. (The fighter numbers stay set after a
+/// match, back at character select, so they alone cannot say a fight is on.)
+pub const SCENE_ADDR: usize = 0x0AA658;
+pub const COMBAT_SCENE: u32 = 0x8018_1D60;
+
+/// Whether the combat scene is running (arena intro, rounds, win screen).
+pub fn in_combat(rdram: &[u8]) -> bool {
+    rdram.get(SCENE_ADDR..SCENE_ADDR + 4).is_some_and(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]) == COMBAT_SCENE)
+}
+
+/// The fighter numbers in a fight now, or `None` for a player with none
+/// (and for both outside the combat scene).
 pub fn fighters_now(rdram: &[u8]) -> [Option<u8>; 2] {
-    FIGHTER_ADDR.map(|a| rdram.get(a).copied().filter(|id| fighter(*id).is_some()))
+    let combat = in_combat(rdram);
+    FIGHTER_ADDR.map(|a| rdram.get(a).copied().filter(|id| combat && fighter(*id).is_some()))
 }
 
 #[derive(Debug, Clone, PartialEq)]
