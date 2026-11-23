@@ -219,6 +219,57 @@ fn challenge_accept_and_codes_pass_encrypted() {
     assert!(!notes[1].iter().any(|n| matches!(n, Note::HostCode { id, .. } if id == "made-up")));
 }
 
+/// Meets `a` and `b`, `a` challenges, `b` accepts: the id, accepted on both.
+fn accepted(a: &mut LobbyNet, b: &mut LobbyNet, t: u64) -> String {
+    meet(&mut [a, b], t);
+    let id = a.challenge(&b.public_key()).unwrap();
+    pump(&mut [a, b], t, |_, n| !challenged(&n[1]).is_empty());
+    b.accept(&id).unwrap();
+    pump(&mut [a, b], t, |_, n| n[0].iter().any(|m| matches!(m, Note::Accepted { id: i, .. } if *i == id)));
+    id
+}
+
+#[test]
+fn an_accepted_challenge_ends_after_a_minute_with_a_note() {
+    let r = FakeRelay::start();
+    let t = t0();
+    let (mut a, mut b) = (lobby(&r, "Alice"), lobby(&r, "Bob"));
+    let id = accepted(&mut a, &mut b, t);
+    let notes = settle(&mut [&mut a, &mut b], t + 59, 200);
+    assert!(notes.iter().all(|n| n.is_empty()), "still on at 59 s: {notes:?}");
+    let notes = settle(&mut [&mut a, &mut b], t + 60, 200);
+    let gone = Note::ChallengeGone { id: id.clone() };
+    assert_eq!(notes[0], vec![gone.clone()], "the challenger is told");
+    assert_eq!(notes[1], vec![gone], "and the one who accepted");
+    // Over: codes for it are not taken.
+    a.send(&b.public_key(), Signal::HostCode { id: id.clone(), code: "late".into() });
+    let notes = settle(&mut [&mut a, &mut b], t + 60, 300);
+    assert!(notes[1].is_empty(), "{:?}", notes[1]);
+}
+
+#[test]
+fn end_challenge_tells_the_other_side() {
+    let r = FakeRelay::start();
+    let t = t0();
+    let (mut a, mut b) = (lobby(&r, "Alice"), lobby(&r, "Bob"));
+    let id = accepted(&mut a, &mut b, t);
+    // The connection after the accept failed on b's side: b ends it.
+    b.end_challenge(&id);
+    let notes = pump(&mut [&mut a, &mut b], t, |_, n| has(&n[0], &Note::ChallengeGone { id: id.clone() }));
+    assert!(notes[1].is_empty(), "no note for the side that ended it: {:?}", notes[1]);
+    // Forgotten on both sides: codes for it are not taken.
+    a.send(&b.public_key(), Signal::HostCode { id: id.clone(), code: "x".into() });
+    b.send(&a.public_key(), Signal::ReplyCode { id: id.clone(), code: "y".into() });
+    let notes = settle(&mut [&mut a, &mut b], t, 300);
+    assert!(notes.iter().all(|n| n.is_empty()), "{notes:?}");
+    // Ending an id that is not on sends nothing.
+    let n = r.received().len();
+    a.end_challenge(&id);
+    a.end_challenge("never-made");
+    settle(&mut [&mut a, &mut b], t, 200);
+    assert!(!r.received()[n..].iter().any(|e| e.kind == 21078), "nothing sent for ids that are over");
+}
+
 #[test]
 fn decline_cancel_and_timeout() {
     let r = FakeRelay::start();

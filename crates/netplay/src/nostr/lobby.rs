@@ -44,8 +44,10 @@ const MAX_AHEAD: u64 = 600;
 /// Ids and codes longer than this are refused.
 const MAX_ID: usize = 64;
 const MAX_CODE: usize = 4096;
-/// Accepted challenges are forgotten after this long.
-const ACTIVE_FOR: u64 = 600;
+/// Accepted challenges end (`ChallengeGone`) this long after the accept:
+/// the codes pass within seconds, and the game gives up connecting after
+/// 30 s.
+pub const ACTIVE_FOR: u64 = 60;
 const NAME_MAX: usize = 16;
 const NAME_MIN: usize = 3;
 
@@ -124,7 +126,8 @@ pub enum Note {
     Challenged { id: String, from: Player },
     /// Challenge `id` is over without a decline: cancelled, timed out,
     /// its player left or was hidden, a crossed challenge of ours that
-    /// lost, or an accepted one the other side gave up on.
+    /// lost, an accepted one the other side gave up on, or an accepted one
+    /// 60 s old (ACTIVE_FOR).
     ChallengeGone { id: String },
     /// Our challenge was accepted: send the host code.
     Accepted { id: String, by: Player },
@@ -372,6 +375,19 @@ impl LobbyNet {
         }
     }
 
+    /// Ends challenge `id` whatever its state and forgets it, telling the
+    /// other player (a cancel, or a decline for one we were sent): for the
+    /// game when the connection after an accept times out or is replaced.
+    /// No note follows; an id that is over already sends nothing.
+    pub fn end_challenge(&mut self, id: &str) {
+        if let Some(i) = self.incoming.iter().position(|c| c.id == id) {
+            let c = self.incoming.remove(i);
+            self.send(&c.from, Signal::Decline { id: c.id, busy: false });
+        } else {
+            self.cancel(id);
+        }
+    }
+
     /// Sends `s` to `to`, encrypted (the codes go this way).
     pub fn send(&mut self, to: &str, s: Signal) {
         let Ok(plain) = serde_json::to_string(&s) else { return };
@@ -448,7 +464,11 @@ impl LobbyNet {
             self.send(&o.to, Signal::Cancel { id: o.id.clone() });
             self.notes.push(Note::Declined { id: o.id, busy: false });
         }
-        self.active.retain(|_, (_, at)| now < *at + ACTIVE_FOR);
+        let over: Vec<String> = self.active.iter().filter(|(_, (_, at))| now >= *at + ACTIVE_FOR).map(|(id, _)| id.clone()).collect();
+        for id in over {
+            self.active.remove(&id);
+            self.notes.push(Note::ChallengeGone { id });
+        }
         self.last_challenge.retain(|_, at| now < *at + CHALLENGE_GAP);
         std::mem::take(&mut self.notes)
     }
