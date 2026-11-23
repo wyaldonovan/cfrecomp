@@ -17,4 +17,15 @@ fn main() {
         None => version,
     };
     println!("cargo:rustc-env=CFGAME_BUILD={id}");
+    // Run again when the commit or the working tree changes (a commit that
+    // touches no source file of this crate must still change the ID).
+    for (flag, files) in [("--git-dir", &["HEAD", "index"][..]), ("--git-common-dir", &["packed-refs", "refs/heads"][..])] {
+        if let Some(dir) = git(&["rev-parse", flag]) {
+            for f in files {
+                println!("cargo:rerun-if-changed={}", std::path::Path::new(&dir).join(f).display());
+            }
+        }
+    }
+    println!("cargo:rerun-if-changed=../../crates");
+    println!("cargo:rerun-if-changed=../../Cargo.lock");
 }
