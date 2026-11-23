@@ -198,6 +198,9 @@ fn serve(s: TcpStream, shared: Arc<Mutex<Shared>>, stop: Arc<AtomicBool>, genera
         if !alive || !sent(ws.flush()) {
             break;
         }
+        // Like a real relay, a CLOSE (or REQ) not read yet does not apply to
+        // these: a client that needs it applied first waits for an answer
+        // sent after it (a REQ's EOSE).
         let live = shared.lock().unwrap().outboxes.get_mut(&id).map(std::mem::take).unwrap_or_default();
         let mut ok = true;
         for e in &live {
@@ -408,11 +411,15 @@ mod tests {
         let live = read_until(&mut l, |v| v[0] == "EVENT");
         assert_eq!(live.last().unwrap()[2]["id"], me.id.as_str());
         send(&mut l, json!(["CLOSE", "live"]));
+        // The relay reads messages in order, so this REQ's EOSE means the
+        // CLOSE is applied (as with a real relay, an event published before
+        // the CLOSE is read may still go out).
+        assert!(req(&mut l, "sync", json!({"kinds": [99]})).is_empty());
         let after = Event::sign(&k1, 21078, tags(&[("p", "me")]), "closed".into(), 4002);
         publish(&mut c, &after);
         // Nothing for a closed subscription: the next thing read is this EOSE.
         send(&mut l, json!(["REQ", "x", {"kinds": [99]}]));
-        let next = read_until(&mut l, |v| v[0] == "EOSE");
+        let next = read_until(&mut l, |v| v[0] == "EOSE" && v[1] == "x");
         assert!(next.iter().all(|v| v[0] != "EVENT"), "{next:?}");
     }
 
@@ -423,7 +430,8 @@ mod tests {
         let mut c = client(&r);
         let t = now();
         let gone = Event::sign(&k, 30078, tags(&[("d", "a"), ("expiration", &(t - 10).to_string())]), "".into(), t - 20);
-        let soon = Event::sign(&k, 30078, tags(&[("d", "b"), ("expiration", &(t + 1).to_string())]), "".into(), t);
+        // Two seconds ahead: one second could pass before the REQ below.
+        let soon = Event::sign(&k, 30078, tags(&[("d", "b"), ("expiration", &(t + 2).to_string())]), "".into(), t);
         let later = Event::sign(&k, 30078, tags(&[("d", "c"), ("expiration", &(t + 600).to_string())]), "".into(), t);
         for e in [&gone, &soon, &later] {
             publish(&mut c, e);
