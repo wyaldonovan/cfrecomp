@@ -453,8 +453,9 @@ fn online(args: &Args, m: &mut Machine, exec: &mut dyn Executor, rom: [u8; 32]) 
             let code = netplay::JoinCode { public: here, lan: here, key: netplay::random_key() };
             Ok(cfgame::lobby::Hosted { socket: s, code, note: None, mapping: None })
         });
-    } else {
-        lobby.host();
+    } else if let Err(e) = lobby.host() {
+        eprintln!("cfgame: {e}");
+        return ExitCode::from(1);
     }
     let started = Instant::now();
     let mut shown = false;

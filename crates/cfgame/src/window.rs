@@ -317,10 +317,10 @@ impl App {
             }
             Some(MenuAction::Changed(s)) => self.apply(s),
             Some(MenuAction::Host) => {
-                if self.playing() {
-                    self.lobby.host();
-                } else {
+                if !self.playing() {
                     self.menu.say("Load your ROM first.".into());
+                } else if let Err(e) = self.lobby.host() {
+                    self.menu.say(e);
                 }
             }
             Some(MenuAction::Join(code)) => {
@@ -496,6 +496,11 @@ impl App {
     /// connects to the relays in the background.
     fn enter_lobby(&mut self) {
         if self.lobby.in_lobby() || !self.playing() {
+            return;
+        }
+        if !self.lobby.lobby_allowed() {
+            // Said once on the Online page; nothing is connected.
+            self.menu.say("The player list needs the standard USA ROM of Clay Fighter: Sculptor's Cut. Playing a friend with a code still works.".into());
             return;
         }
         let mut s = self.settings.clone();
@@ -791,8 +796,9 @@ impl ApplicationHandler for App {
             return;
         }
         if self.window.is_some() {
+            let minimised = self.window.as_ref().and_then(|w| w.is_minimized()).unwrap_or(false);
             if Instant::now() >= self.next_frame {
-                if self.lobby.playing() {
+                if self.lobby.playing() || (minimised && self.lobby.in_lobby()) {
                     // Online the game never waits on a redraw: Windows sends
                     // none to a minimised window, which would stop the match
                     // for both players (a pause by other means).

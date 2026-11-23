@@ -176,6 +176,7 @@ fn the_online_page_lists_players_and_challenges() {
         outgoing: None,
         relays: 2,
         note: None,
+        connecting: false,
     });
     h.frame(Vec::new());
     h.frame(Vec::new());

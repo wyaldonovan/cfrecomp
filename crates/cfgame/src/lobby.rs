@@ -105,6 +105,8 @@ pub enum View {
         outgoing: Option<(Player, u64)>,
         relays: usize,
         note: Option<String>,
+        /// An accepted challenge is connecting (Cancel is offered).
+        connecting: bool,
     },
 }
 
@@ -132,6 +134,8 @@ pub struct Lobby {
     /// When each player was last challenged (Unix seconds): the other side
     /// drops a second challenge within the protocol's gap as a flood.
     last_challenged: Vec<(String, u64)>,
+    /// Seconds an accepted challenge may take to connect.
+    connect_timeout: u64,
 }
 
 /// This machine's address on the local network, with `port`.
@@ -192,7 +196,14 @@ impl Lobby {
             challenge: None,
             lobby_note: None,
             last_challenged: Vec::new(),
+            connect_timeout: 30,
         }
+    }
+
+    /// Seconds an accepted challenge may take to become a session before
+    /// both players go back to the list (30 by default).
+    pub fn set_connect_timeout(&mut self, secs: u64) {
+        self.connect_timeout = secs;
     }
 
     /// How hosting and joining get their sockets and codes for challenges
@@ -224,21 +235,29 @@ impl Lobby {
         Ok(())
     }
 
-    /// Leaves the Players list (others see this player go at once).
+    /// Leaves the Players list (others see this player go at once). Does
+    /// not wait: the goodbye goes out in the background.
     pub fn leave_lobby(&mut self) {
+        let _ = self.leave_lobby_closing();
+    }
+
+    fn leave_lobby_closing(&mut self) -> Option<netplay::nostr::Closing> {
         self.cancel_challenge();
         for (id, _, _) in std::mem::take(&mut self.incoming) {
             if let Some(n) = self.net.as_mut() {
                 n.decline(&id);
             }
         }
-        if let Some(n) = self.net.take() {
-            n.shutdown();
-        }
+        self.net.take().map(|n| n.shutdown())
     }
 
     pub fn in_lobby(&self) -> bool {
         self.net.is_some()
+    }
+
+    /// Whether this ROM may join the player list (the known good dump).
+    pub fn lobby_allowed(&self) -> bool {
+        self.rom_ok
     }
 
     /// This player's name in the list (3 to 16 printable characters).
@@ -269,6 +288,9 @@ impl Lobby {
         if !matches!(self.state, State::Off | State::Failed(_)) || self.challenge.is_some() {
             return Err("Finish what you are doing first.".into());
         }
+        if !self.incoming.is_empty() {
+            return Err("Answer the challenge waiting for you first.".into());
+        }
         let net = self.net.as_mut().ok_or("Not in the player list.")?;
         let peer = net.players().into_iter().find(|p| p.key == key).ok_or("That player is not in the list any more.")?;
         let now = unix_now();
@@ -286,13 +308,15 @@ impl Lobby {
         Ok(())
     }
 
-    /// Withdraws this player's challenge (before or while connecting).
+    /// Withdraws this player's challenge, before or while connecting (the
+    /// other player is told either way).
     pub fn cancel_challenge(&mut self) {
         if let Some(c) = self.challenge.take() {
             if let Some(n) = self.net.as_mut() {
-                match c.role {
-                    Role::Host => n.cancel(&c.id),
-                    Role::Join => n.decline(&c.id),
+                if c.accepted {
+                    n.end_challenge(&c.id);
+                } else {
+                    n.cancel(&c.id);
                 }
             }
             if !self.playing() {
@@ -418,8 +442,12 @@ impl Lobby {
 
     /// Starts hosting: maps a port or finds the public address in the
     /// background, then shows a join code and waits.
-    pub fn host(&mut self) {
+    pub fn host(&mut self) -> Result<(), String> {
+        if self.challenge.is_some() {
+            return Err("Finish or cancel the challenge first.".into());
+        }
         self.host_with(prepare_host);
+        Ok(())
     }
 
     /// `host`, with a chosen way to get the socket and code (tests use
@@ -436,6 +464,9 @@ impl Lobby {
     /// Joins with a pasted code; a code that cannot be read is refused at
     /// once with the reason.
     pub fn join(&mut self, text: &str) -> Result<(), String> {
+        if self.challenge.is_some() {
+            return Err("Finish or cancel the challenge first.".into());
+        }
         self.join_with(text, prepare_join)
     }
 
@@ -496,6 +527,16 @@ impl Lobby {
             self.state = State::Off;
         }
         self.drive_challenge();
+        let late = self
+            .challenge
+            .as_ref()
+            .filter(|c| c.accepted && unix_now().saturating_sub(c.at) > self.connect_timeout)
+            .map(|c| c.peer.name.clone());
+        if let (Some(name), false) = (late, self.playing()) {
+            self.cancel_challenge();
+            self.state = State::Off;
+            self.lobby_note = Some(format!("Could not connect to {name}. Try the challenge again, or play with a code."));
+        }
         let presence = self.presence();
         if let Some(n) = self.net.as_mut() {
             n.set_status(presence);
@@ -639,10 +680,14 @@ impl Lobby {
     /// On quitting: leaves the list and any match, and takes the port
     /// mapping off the router.
     pub fn shutdown(&mut self) {
-        self.leave_lobby();
+        let closing = self.leave_lobby_closing();
         self.cancel();
         if let Some(m) = self.mapping.take() {
             m.remove();
+        }
+        // Quitting: give the list's goodbye a moment to reach the relays.
+        if let Some(c) = closing {
+            c.wait(Duration::from_millis(800));
         }
     }
 
@@ -660,6 +705,7 @@ impl Lobby {
                     outgoing: self.outgoing(),
                     relays: net.relays_connected(),
                     note,
+                    connecting: self.challenge.as_ref().is_some_and(|c| c.accepted),
                 };
             }
         }

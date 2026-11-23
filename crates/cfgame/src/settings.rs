@@ -306,7 +306,13 @@ impl Settings {
         if let Some(pl) = section(&t, "players", n) {
             unknown(pl, "players", &["name", "key", "hidden", "relays"], n);
             field(pl, "players", "name", &mut s.players.name, |x: &String| x.chars().count() <= 16 && !x.chars().any(char::is_control), n);
-            field(pl, "players", "key", &mut s.players.key, |x: &String| x.is_empty() || is_key_hex(x), n);
+            // The secret key is never repeated in a notice.
+            if let Some(v) = pl.get("key") {
+                match v.as_str() {
+                    Some(k) if k.is_empty() || is_key_hex(k) => s.players.key = k.to_string(),
+                    _ => n.push("players.key is not a valid key (64 hex digits); a new one will be made".into()),
+                }
+            }
             field(pl, "players", "hidden", &mut s.players.hidden, |x: &Vec<String>| x.iter().all(|k| is_key_hex(k)), n);
             field(
                 pl,

@@ -74,9 +74,10 @@ Challenge an available player; they accept or decline on their Online page
 (a notice over the game tells them). On accept the two games connect by
 themselves and play over rollback: the challenger is player 1 (left), the
 challenged player 2 (right). The list lives on public Nostr relays
-(nos.lol, relay.primal.net, offchain.pub, relay.nostr.net): only names,
-tags and statuses are public; addresses travel encrypted (NIP-44) to the
-opponent only. Only the known good USA ROM dump joins the list. *Hide*
+(nos.lol, relay.primal.net, offchain.pub, relay.nostr.net): names, tags
+and statuses are public; the relay operators see each player's internet
+address, as any website does; other players get it only when they play,
+encrypted (NIP-44) to the opponent alone. Only the known good USA ROM dump joins the list. *Hide*
 removes a player for good.
 
 **Online with a code** (Esc, then Online, then *Play a friend with a code*):

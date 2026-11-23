@@ -329,6 +329,7 @@ impl Menu {
             });
         });
         ui.small("You challenge as player 1 (left); whoever you challenge plays player 2 (right). Every match uses rollback netcode.");
+        ui.small("Your name and status are public. The lobby servers see your internet address, as any website does; other players get it only when you play them.");
         action
     }
 
@@ -416,15 +417,20 @@ impl Menu {
                     ui.small("Rematch reconnects with the same code; the other player presses Rematch too.");
                 }
             }
-            View::Players { name, players, incoming, outgoing, relays, note } => {
+            View::Players { name, players, incoming, outgoing, relays, note, connecting } => {
                 action = self.players_page(ui, &name, &players, &incoming, outgoing.as_ref(), relays, note.as_deref());
+                if connecting && ui.button("Cancel").clicked() {
+                    action = Some(MenuAction::CancelChallenge);
+                }
                 ui.add_space(8.0);
                 ui.separator();
-                egui::CollapsingHeader::new("Play a friend with a code").show(ui, |ui| {
-                    if let Some(a) = self.code_page(ui, s) {
-                        action = Some(a);
-                    }
-                });
+                if outgoing.is_none() && !connecting {
+                    egui::CollapsingHeader::new("Play a friend with a code").show(ui, |ui| {
+                        if let Some(a) = self.code_page(ui, s) {
+                            action = Some(a);
+                        }
+                    });
+                }
                 if ui.small_button("Leave the player list").clicked() {
                     action = Some(MenuAction::LeaveLobby);
                 }

@@ -148,3 +148,48 @@ fn only_the_known_good_rom_enters_the_lobby() {
     assert!(e.contains("USA"), "{e}");
     assert!(!matches!(l.view(), View::Players { .. }));
 }
+
+/// An accepted challenge that does not connect in time (here the host is
+/// still preparing) returns both players to the list, saying why, instead
+/// of leaving them "Connecting" for ever.
+#[test]
+fn an_accepted_challenge_that_never_connects_returns_both_to_the_list() {
+    let relay = FakeRelay::start();
+    let (mut a, mut b) = (player(&relay, "Alice"), player(&relay, "Bob"));
+    a.set_preparers(
+        || {
+            std::thread::sleep(Duration::from_secs(4));
+            Err("too slow".into())
+        },
+        |_| Err("unused".into()),
+    );
+    b.set_connect_timeout(1);
+    until(&mut [&mut a, &mut b], "listed", |l| sees(l[0], "Bob", Status::Available));
+    let bob = key_of(&a, "Bob");
+    a.challenge(&bob).unwrap();
+    until(&mut [&mut a, &mut b], "challenged", |l| !l[1].incoming().is_empty());
+    let id = b.incoming()[0].0.clone();
+    b.accept(&id).unwrap();
+    until(&mut [&mut a, &mut b], "both back in the list", |l| {
+        matches!(l[1].view(), View::Players { note: Some(ref n), .. } if n.contains("connect"))
+            && matches!(l[0].view(), View::Players { outgoing: None, note: Some(_), .. })
+    });
+    until(&mut [&mut a, &mut b], "available again", |l| sees(l[0], "Bob", Status::Available) && sees(l[1], "Alice", Status::Available));
+}
+
+/// While a challenge is under way, playing a friend with a code is refused
+/// (it would take over the connection the challenge is using), and so is
+/// challenging while a challenge waits for this player's answer.
+#[test]
+fn one_thing_at_a_time() {
+    let relay = FakeRelay::start();
+    let (mut a, mut b, mut c) = (player(&relay, "Alice"), player(&relay, "Bob"), player(&relay, "Carol"));
+    until(&mut [&mut a, &mut b, &mut c], "listed", |l| sees(l[0], "Bob", Status::Available) && sees(l[1], "Carol", Status::Available));
+    let bob = key_of(&a, "Bob");
+    a.challenge(&bob).unwrap();
+    assert!(a.join("AAAA-AAAA-AAAA-AAAA-AAAA-AAAA-AAAA").is_err(), "no code play during a challenge");
+    until(&mut [&mut a, &mut b, &mut c], "challenged", |l| !l[1].incoming().is_empty());
+    let carol = key_of(&b, "Carol");
+    let e = b.challenge(&carol).unwrap_err();
+    assert!(e.to_lowercase().contains("answer"), "{e}");
+}

@@ -60,8 +60,11 @@ they accept, the two games connect by themselves and restart for the
 match. Whoever challenges is player 1 (left side); whoever is challenged
 is player 2 (right side). Each of you uses your own controls.
 
-Only names are public. Your internet address is sent, encrypted, only to
-the player you play. "Hide" removes a player from your list for good.
+Your name and status are public to everyone in the list. The lobby
+servers (public Nostr relays) see your internet address, as any website
+you visit does; other players get it only when you play them, encrypted.
+Opening Esc > Online joins the list; "Leave the player list" leaves it.
+"Hide" removes a player from your list for good.
 The player list needs the standard USA ROM dump.
 
 
