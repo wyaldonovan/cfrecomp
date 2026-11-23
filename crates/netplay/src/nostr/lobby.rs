@@ -43,8 +43,14 @@ pub const CHALLENGE_GAP: u64 = 10;
 pub const SIGNAL_MAX_AGE: u64 = 60;
 /// Players listed at most.
 pub const MAX_PLAYERS: usize = 200;
-/// Players remembered at most (more are ignored until some expire).
+/// Players remembered at most (more are ignored until some expire; our
+/// contacts are let in past it).
 const MAX_KNOWN: usize = 1000;
+/// Presence content longer than this is dropped unparsed (a real one is
+/// about 60 bytes: a 16-character name and a status).
+const PRESENCE_MAX: usize = 256;
+/// Contacts remembered (the most recent kept).
+const CONTACTS_MAX: usize = 64;
 /// A peer's expiration further ahead than this is cut to it.
 const MAX_AHEAD: u64 = 600;
 /// Ids and codes longer than this are refused.
@@ -257,6 +263,8 @@ pub struct LobbyNet {
     refused: HashMap<String, u64>,
     /// Conversation keys by peer key.
     conv: HashMap<String, [u8; 32]>,
+    /// Players we challenged or whose challenge we accepted, latest last.
+    contacts: VecDeque<String>,
     notes: Vec<Note>,
     work: Work,
 }
@@ -287,6 +295,7 @@ impl LobbyNet {
             ended: VecDeque::new(),
             refused: HashMap::new(),
             conv: HashMap::new(),
+            contacts: VecDeque::new(),
             notes: Vec::new(),
             work: Work::default(),
         }
@@ -343,18 +352,35 @@ impl LobbyNet {
         }
     }
 
-    /// Everyone listed: available first, then by name; never ourselves; at
-    /// most 200.
+    /// Everyone listed: players we have played or challenged first (our
+    /// contacts: we challenged them, or accepted their challenge), then the
+    /// available, then by name; never ourselves; at most 200.
+    ///
+    /// The limit: anyone can make keys for free, so without a server a
+    /// stranger can fill the list (and the 1000 remembered) with made-up
+    /// players and push real ones off it. Contacts are listed first and
+    /// let in past the 1000, so people we know stay reachable; a real
+    /// player we have never met can still be crowded out.
     pub fn players(&self) -> Vec<Player> {
-        let mut v: Vec<Player> = self.players.values().filter(|s| s.expires > self.now).map(|s| s.player.clone()).collect();
-        v.sort_by(|a, b| {
-            (a.status != Status::Available)
-                .cmp(&(b.status != Status::Available))
+        let mut v: Vec<(bool, Player)> =
+            self.players.values().filter(|s| s.expires > self.now).map(|s| (!self.contacts.contains(&s.player.key), s.player.clone())).collect();
+        v.sort_by(|(ca, a), (cb, b)| {
+            ca.cmp(cb)
+                .then_with(|| (a.status != Status::Available).cmp(&(b.status != Status::Available)))
                 .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
                 .then_with(|| a.key.cmp(&b.key))
         });
         v.truncate(MAX_PLAYERS);
-        v
+        v.into_iter().map(|(_, p)| p).collect()
+    }
+
+    /// Marks `key` as a contact (most recent last; the oldest forgotten).
+    fn contact(&mut self, key: &str) {
+        self.contacts.retain(|k| k != key);
+        if self.contacts.len() >= CONTACTS_MAX {
+            self.contacts.pop_front();
+        }
+        self.contacts.push_back(key.to_string());
     }
 
     fn listed(&self, key: &str) -> Option<&Player> {
@@ -387,6 +413,7 @@ impl LobbyNet {
             return Err("They are challenging you: answer them.".into());
         }
         let id = random_id();
+        self.contact(key);
         self.send(key, Signal::Challenge { id: id.clone() });
         self.outgoing = Some(Outgoing { id: id.clone(), to: key.to_string(), at: self.now });
         Ok(id)
@@ -410,6 +437,7 @@ impl LobbyNet {
         };
         // A lapsed one is already gone: tick removes it at 30 s.
         let c = self.incoming.remove(i);
+        self.contact(&c.from);
         self.send(&c.from, Signal::Accept { id: c.id.clone() });
         self.active.insert(c.id, (c.from, self.now));
         Ok(())
@@ -635,6 +663,12 @@ impl LobbyNet {
         if self.players.get(&e.pubkey).is_some_and(|s| s.created_at > e.created_at) {
             return; // an older presence than the one we have
         }
+        if e.content.len() > PRESENCE_MAX {
+            return; // not one of ours: never parsed
+        }
+        if !self.players.contains_key(&e.pubkey) && self.players.len() >= MAX_KNOWN && !self.contacts.contains(&e.pubkey) {
+            return; // full: a new player is not even parsed
+        }
         self.work.presences_parsed += 1;
         let Ok(Value::Object(c)) = serde_json::from_str::<Value>(&e.content) else { return };
         let Some(status) = c.get("status").and_then(Value::as_str) else { return };
@@ -646,9 +680,6 @@ impl LobbyNet {
         }
         let Some(status) = Status::parse(status) else { return };
         if expires <= self.now {
-            return;
-        }
-        if !self.players.contains_key(&e.pubkey) && self.players.len() >= MAX_KNOWN {
             return;
         }
         let name = clean_name(c.get("name").and_then(Value::as_str).unwrap_or(""));

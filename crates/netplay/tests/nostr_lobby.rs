@@ -589,6 +589,81 @@ fn a_flood_of_signals_costs_little_and_is_not_answered() {
 }
 
 #[test]
+fn presence_over_256_bytes_is_not_even_parsed() {
+    let r = FakeRelay::start();
+    let t = t0();
+    let mut a = lobby(&r, "Alice");
+    let attacker = Pool::connect(&[r.url()]);
+    wait_for(10, || attacker.connected() == 1);
+    pump(&mut [&mut a], t, |ls, _| ls[0].relays_connected() == 1);
+    let big = Keys::generate();
+    let content = serde_json::json!({"name": "Big", "status": "available", "pad": "p".repeat(300)}).to_string();
+    assert!(content.len() > 256);
+    attacker.publish(&Event::sign(&big, 30078, presence_tags(BUILD, t + 120), content, t));
+    let fits = Keys::generate();
+    let content = serde_json::json!({"name": "Fits", "status": "available", "pad": "p".repeat(200)}).to_string();
+    assert!(content.len() <= 256);
+    attacker.publish(&Event::sign(&fits, 30078, presence_tags(BUILD, t + 120), content, t));
+    let before = a.work().presences_parsed;
+    // One relay keeps the order: once "Fits" is listed, "Big" was looked at.
+    pump(&mut [&mut a], t, |ls, _| lists(ls[0], "Fits"));
+    assert!(!lists(&a, "Big"), "over 256 bytes: not listed");
+    assert_eq!(a.work().presences_parsed - before, 1, "and not parsed: {:?}", a.work());
+    attacker.shutdown();
+}
+
+#[test]
+fn with_1000_known_a_new_presence_is_not_parsed() {
+    let r = FakeRelay::start();
+    let t = t0();
+    let mut a = lobby(&r, "Alice");
+    let attacker = Pool::connect(&[r.url()]);
+    wait_for(10, || attacker.connected() == 1);
+    pump(&mut [&mut a], t, |ls, _| ls[0].relays_connected() == 1);
+    let keys: Vec<Keys> = (0..1000).map(|_| Keys::generate()).collect();
+    for (i, k) in keys.iter().enumerate() {
+        attacker.publish(&Event::sign(k, 30078, presence_tags(BUILD, t + 120), format!(r#"{{"name":"s{i:04}","status":"busy"}}"#), t));
+    }
+    // Known once the last of them changed name (one relay keeps the order).
+    let last = &keys[999];
+    attacker.publish(&Event::sign(last, 30078, presence_tags(BUILD, t + 120), r#"{"name":"Last","status":"busy"}"#.into(), t + 1));
+    pump(&mut [&mut a], t, |ls, _| ls[0].players().iter().any(|p| p.name == "Last"));
+    let before = a.work().presences_parsed;
+    for _ in 0..50 {
+        attacker.publish(&presence_of(&Keys::generate(), "Newcomer", t));
+    }
+    attacker.publish(&Event::sign(last, 30078, presence_tags(BUILD, t + 120), r#"{"name":"Later","status":"busy"}"#.into(), t + 2));
+    pump(&mut [&mut a], t, |ls, _| ls[0].players().iter().any(|p| p.name == "Later"));
+    assert_eq!(a.work().presences_parsed - before, 1, "only the known player's refresh is parsed: {:?}", a.work());
+    attacker.shutdown();
+}
+
+#[test]
+fn players_we_played_or_challenged_are_listed_first() {
+    let r = FakeRelay::start();
+    let t = t0();
+    let (mut a, mut b) = (lobby(&r, "Alice"), lobby(&r, "Zed"));
+    meet(&mut [&mut a, &mut b], t);
+    let id = a.challenge(&b.public_key()).unwrap();
+    pump(&mut [&mut a, &mut b], t, |_, n| !challenged(&n[1]).is_empty());
+    b.decline(&id);
+    pump(&mut [&mut a, &mut b], t, |_, n| has(&n[0], &Note::Declined { id: id.clone(), busy: false }));
+    // 205 others, all sorting before "Zed", push past the 200 listed.
+    let attacker = Pool::connect(&[r.url()]);
+    let keys: Vec<Keys> = (0..205).map(|_| Keys::generate()).collect();
+    for (i, k) in keys.iter().enumerate() {
+        attacker.publish(&presence_of(k, &format!("Aaa{i:03}"), t));
+    }
+    let last = keys[204].public_hex();
+    wait_for(20, || r.events().iter().any(|e| e.pubkey == last));
+    settle(&mut [&mut a, &mut b], t, 1500);
+    let ps = a.players();
+    assert_eq!(ps.len(), 200);
+    assert_eq!(ps[0].key, b.public_key(), "the player we challenged comes first: {:?}", &ps[..3]);
+    attacker.shutdown();
+}
+
+#[test]
 fn at_most_64_events_are_taken_in_per_tick() {
     let r = FakeRelay::start();
     let t = t0();
@@ -635,7 +710,7 @@ fn hostile_names_are_cleaned() {
     let attacker = Pool::connect(&[r.url()]);
     let cases: Vec<(serde_json::Value, &str)> = vec![
         (serde_json::json!("Bad\u{0}\u{7}Na\u{1b}[31mme\n"), "BadNa[31mme"),
-        (serde_json::json!("x".repeat(10_000)), "xxxxxxxxxxxxxxxx"),
+        (serde_json::json!("x".repeat(100)), "xxxxxxxxxxxxxxxx"),
         (serde_json::json!("\u{202e}evil\u{200b}"), "evil"),
         (serde_json::json!(""), "player"),
         (serde_json::json!("\u{1}\u{2}\u{3}"), "player"),
