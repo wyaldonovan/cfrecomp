@@ -1,0 +1,2 @@
+bip340-test-vectors.csv: https://github.com/bitcoin/bips/blob/master/bip-0340/test-vectors.csv (BIP-340, BSD-2-Clause).
+nip44.vectors.json: https://github.com/paulmillr/nip44/blob/main/nip44.vectors.json (NIP-44 v2 test vectors, MIT).

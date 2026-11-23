@@ -6,6 +6,7 @@
 pub mod code;
 pub mod link;
 pub mod lossy;
+pub mod nostr;
 pub mod portmap;
 pub mod stun;
 
