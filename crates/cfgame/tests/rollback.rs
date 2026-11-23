@@ -92,3 +92,85 @@ fn rolling_back_every_frame_changes_nothing() {
     }
     assert_eq!(m.state_hash(), straight.state_hash());
 }
+
+fn net_pads(s: &Script, f: u64) -> [cfgame::online::NetPad; 2] {
+    let p = s.pads(f);
+    [p[0].into(), p[1].into()]
+}
+
+/// GGRS's sync test: every frame it rolls back 7 frames, re-simulates
+/// them and compares checksums with the first run, through the menus,
+/// character select and into the fight. Any state the snapshots miss, or
+/// anything not decided by the inputs, fails it.
+#[test]
+#[ignore]
+fn ggrs_sync_test_over_a_vs_match() {
+    let s = vs_match();
+    let (mut m, mut jit) = boot(&s);
+    let mut session = ggrs::SessionBuilder::<cfgame::online::GgrsConfig>::new()
+        .with_num_players(2)
+        .unwrap()
+        .with_check_distance(7)
+        .with_input_delay(0)
+        .start_synctest_session()
+        .unwrap();
+    for f in 0..2700u64 {
+        let pads = net_pads(&s, f);
+        for (h, p) in pads.iter().enumerate() {
+            session.add_local_input(h, *p).unwrap();
+        }
+        let requests = session.advance_frame().unwrap_or_else(|e| panic!("frame {f}: {e}"));
+        cfgame::online::handle(requests, &mut m, &mut jit, 1);
+    }
+    assert!(cfgame::online::fighting(&m), "the run reached the fight");
+}
+
+/// Online nobody can pause a fight: Start pressed mid-fight changes the
+/// game offline (it pauses), and changes nothing at all online.
+#[test]
+#[ignore]
+fn start_cannot_pause_a_fight_online() {
+    use cfgame::online::{step, NetPad};
+    let s = vs_match();
+    let (mut m, mut jit) = boot(&s);
+    // Into the fight (the always-on unlock moves the menus' timing a little).
+    let mut f0 = 0;
+    while !cfgame::online::fighting(&m) || f0 < 2450 {
+        step(&mut m, &mut jit, net_pads(&s, f0));
+        f0 += 1;
+        assert!(f0 < 4000, "never reached the fight");
+    }
+    // Well into it: past the round's opening.
+    for _ in 0..200 {
+        step(&mut m, &mut jit, net_pads(&s, f0));
+        f0 += 1;
+    }
+    assert!(cfgame::online::fighting(&m), "in the fight at frame {f0}");
+    let at = m.snapshot();
+    let start = |mut p: [NetPad; 2], f: u64| {
+        if (f0 + 10..f0 + 14).contains(&f) {
+            p[0].buttons |= n64types::buttons::START;
+        }
+        p
+    };
+    let mut run = |m: &mut Machine, online: bool, press: bool| {
+        m.restore(&at);
+        for f in f0..f0 + 300 {
+            let p = if press { start(net_pads(&s, f), f) } else { net_pads(&s, f) };
+            if online {
+                step(m, &mut jit, p);
+            } else {
+                cfgame::game::apply(&mut m.bus.rdram, &cfgame::game::UNLOCK_ALL);
+                m.run_frame_with([p[0].pad(), p[1].pad(), Default::default(), Default::default()], &mut jit);
+            }
+        }
+        m.state_hash()
+    };
+    let plain = run(&mut m, true, false);
+    let pressed_online = run(&mut m, true, true);
+    let plain_offline = run(&mut m, false, false);
+    let pressed_offline = run(&mut m, false, true);
+    assert_eq!(plain, plain_offline, "online and offline agree without Start");
+    assert_ne!(pressed_offline, plain_offline, "offline, Start pauses the fight");
+    assert_eq!(pressed_online, plain, "online, Start does nothing in a fight");
+}

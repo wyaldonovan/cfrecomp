@@ -72,11 +72,15 @@ user to check.
 - One UDP socket per session, used first for the handshake and then by
   GGRS (packets tagged by their first byte).
 - The host learns its public address from public STUN servers
-  (Google, Cloudflare; a minimal STUN client of our own, no dependency) and
-  tries UPnP port mapping where the router allows it *(my call: best
-  effort; hole punching alone covers most home routers)*.
-- **Join code** *(my call)*: public IPv4 and port, LAN IPv4, and a random
-  32-bit session key, in Crockford base32, grouped `XXXX-XXXX-...`. The
+  (Google, Cloudflare; a minimal STUN client of our own, no dependency).
+  UPnP port mapping is left out *(my call)*: the one maintained crate
+  (igd-next) pulls in about 25 crates of URL and Unicode handling under the
+  Unicode-3.0 licence, outside our list; hole punching covers most home
+  routers, and the failure message tells players which port to forward.
+- **Join code** *(my call)*: public IPv4 and port, LAN IPv4 and port, a
+  random 32-bit session key and a CRC-8 check (17 bytes), in Crockford
+  base32: 28 characters in groups of four. Any one-character typo is
+  caught. The
   joiner tries the LAN address and the public one at once.
 - Handshake: both send Hello (protocol version, build version, ROM identity
   hash, session key) until answered; a mismatch is refused with a plain

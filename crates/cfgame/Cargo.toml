@@ -19,6 +19,7 @@ winit = "0.30"
 gilrs = "0.11"
 cpal = "0.15"
 serde = { version = "1", features = ["derive"] }
+ggrs = "0.13"
 toml = "0.8"
 rfd = "0.15"
 egui = "0.32"
