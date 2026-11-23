@@ -2317,6 +2317,7 @@ dependencies = [
  "hkdf",
  "hmac",
  "k256",
+ "netplay",
  "serde",
  "serde_json",
  "sha2",

@@ -21,7 +21,13 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tungstenite = { version = "0.26", features = ["native-tls"] }
 
+[features]
+# The loopback relay in netplay::nostr::fake_relay, for other crates' tests.
+fake-relay = []
+
 [dev-dependencies]
+# This crate's own integration tests use the fake relay.
+netplay = { path = ".", features = ["fake-relay"] }
 # Already in the build (GGRS decodes inputs with it): the link's own
 # decoder is checked against it.
 bitfield-rle = "=0.2.1"

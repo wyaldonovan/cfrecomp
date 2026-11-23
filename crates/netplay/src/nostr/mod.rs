@@ -3,6 +3,8 @@
 //! lobby protocol on top.
 
 pub mod event;
+#[cfg(any(test, feature = "fake-relay"))]
+pub mod fake_relay;
 pub mod nip44;
 
 pub use event::{Event, Keys};
