@@ -98,7 +98,41 @@ pub struct Machine {
     pub entry: u32,
 }
 
+/// Everything the game can observe at a frame boundary, for rollback:
+/// taken with `Machine::snapshot`, put back with `Machine::restore`.
+#[derive(Clone)]
+pub struct Snapshot {
+    cpu: Cpu,
+    bus: N64Bus,
+    frame: u64,
+    idle_skipped: u64,
+    idle_cache: idle::IdleCache,
+    idle_last: (u32, u64),
+}
+
 impl Machine {
+    /// A copy of the game's whole state (the ROM is shared, not copied).
+    pub fn snapshot(&self) -> Snapshot {
+        Snapshot {
+            cpu: self.cpu.clone(),
+            bus: self.bus.snapshot(),
+            frame: self.frame,
+            idle_skipped: self.idle_skipped,
+            idle_cache: self.idle_cache.clone(),
+            idle_last: self.idle_last,
+        }
+    }
+
+    /// Puts back a snapshot (see `N64Bus::restore_from` for compiled code).
+    pub fn restore(&mut self, s: &Snapshot) {
+        self.bus.restore_from(&s.bus);
+        self.cpu.clone_from(&s.cpu);
+        self.frame = s.frame;
+        self.idle_skipped = s.idle_skipped;
+        self.idle_cache.clone_from(&s.idle_cache);
+        self.idle_last = s.idle_last;
+    }
+
     pub fn boot(rom: Rom) -> Result<Machine, BootError> {
         let mut cpu = Cpu::new();
         let mut bus = N64Bus::new(Rom::from_bytes(rom.bytes().to_vec()).expect("already a valid ROM"));

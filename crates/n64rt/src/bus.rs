@@ -101,6 +101,37 @@ impl N64Bus {
 
     /// Device state the game can observe (not RDRAM), as bytes in a fixed
     /// order: for state hashes and checksums.
+    /// A copy of the bus for rollback, without the recompiler's bookkeeping
+    /// (where compiled code lives), which is not game state.
+    pub fn snapshot(&self) -> N64Bus {
+        let mut s = self.clone();
+        s.code_lines = Vec::new();
+        s.dirty_lines = Vec::new();
+        s
+    }
+
+    /// Puts back a `snapshot`. The recompiler's marks are kept, and every
+    /// marked line whose bytes this changes is reported written, as a CPU
+    /// store would be, so code compiled from what was there is checked
+    /// again before it runs.
+    pub fn restore_from(&mut self, s: &N64Bus) {
+        let mut code_lines = std::mem::take(&mut self.code_lines);
+        let mut dirty = std::mem::take(&mut self.dirty_lines);
+        let line = 1usize << CODE_LINE_BITS;
+        for (i, mark) in code_lines.iter_mut().enumerate() {
+            if *mark != 0 {
+                let r = i * line..(i + 1) * line;
+                if self.rdram.get(r.clone()) != s.rdram.get(r) {
+                    *mark = 0;
+                    dirty.push(i as u32);
+                }
+            }
+        }
+        self.clone_from(s);
+        self.code_lines = code_lines;
+        self.dirty_lines = dirty;
+    }
+
     pub fn state_bytes(&self) -> Vec<u8> {
         let mut b = Vec::with_capacity(16 * 1024);
         b.extend_from_slice(&self.dmem);
