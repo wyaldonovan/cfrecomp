@@ -30,6 +30,13 @@ pub enum Event {
     Vi,
 }
 
+/// The bus at a frame boundary, for rollback (see `N64Bus::snapshot`).
+#[derive(Clone)]
+pub struct BusSnapshot {
+    bus: N64Bus,
+    rdram: Vec<u8>,
+}
+
 #[derive(Clone)]
 pub struct N64Bus {
     pub rdram: Vec<u8>,
@@ -101,20 +108,59 @@ impl N64Bus {
 
     /// Device state the game can observe (not RDRAM), as bytes in a fixed
     /// order: for state hashes and checksums.
-    /// A copy of the bus for rollback, without the recompiler's bookkeeping
-    /// (where compiled code lives), which is not game state.
-    pub fn snapshot(&self) -> N64Bus {
-        let mut s = self.clone();
-        s.code_lines = Vec::new();
-        s.dirty_lines = Vec::new();
-        s
+    /// Everything but RDRAM and the recompiler's and debugger's bookkeeping
+    /// (where compiled code lives, verify's journal, logged addresses),
+    /// which is not game state.
+    fn without_ram(&self) -> N64Bus {
+        N64Bus {
+            rdram: Vec::new(),
+            dmem: self.dmem,
+            imem: self.imem,
+            mi: self.mi.clone(),
+            vi: self.vi.clone(),
+            pi: self.pi.clone(),
+            si: self.si.clone(),
+            ai: self.ai.clone(),
+            sp: self.sp.clone(),
+            dp: self.dp.clone(),
+            pif: self.pif.clone(),
+            rsp: self.rsp.clone(),
+            rom: self.rom.clone(),
+            now: self.now,
+            events: self.events.clone(),
+            next_due: self.next_due,
+            seq: self.seq,
+            unmapped: self.unmapped,
+            code_lines: Vec::new(),
+            dirty_lines: Vec::new(),
+            journal: None,
+            io_touched: self.io_touched,
+            vi_acks: self.vi_acks,
+            logged: HashSet::new(),
+        }
+    }
+
+    /// A copy of the bus for rollback.
+    pub fn snapshot(&self) -> BusSnapshot {
+        BusSnapshot { bus: self.without_ram(), rdram: self.rdram.clone() }
+    }
+
+    /// `snapshot` into an existing one, reusing its RAM buffer (no 8 MB
+    /// allocation per frame).
+    pub fn snapshot_into(&self, s: &mut BusSnapshot) {
+        s.bus = self.without_ram();
+        if s.rdram.len() == self.rdram.len() {
+            s.rdram.copy_from_slice(&self.rdram);
+        } else {
+            s.rdram = self.rdram.clone();
+        }
     }
 
     /// Puts back a `snapshot`. The recompiler's marks are kept, and every
     /// marked line whose bytes this changes is reported written, as a CPU
     /// store would be, so code compiled from what was there is checked
     /// again before it runs.
-    pub fn restore_from(&mut self, s: &N64Bus) {
+    pub fn restore_from(&mut self, s: &BusSnapshot) {
         let mut code_lines = std::mem::take(&mut self.code_lines);
         let mut dirty = std::mem::take(&mut self.dirty_lines);
         let line = 1usize << CODE_LINE_BITS;
@@ -127,9 +173,20 @@ impl N64Bus {
                 }
             }
         }
-        self.clone_from(s);
+        let mut rdram = std::mem::take(&mut self.rdram);
+        let journal = self.journal.take();
+        let logged = std::mem::take(&mut self.logged);
+        *self = s.bus.without_ram();
+        if rdram.len() == s.rdram.len() {
+            rdram.copy_from_slice(&s.rdram);
+        } else {
+            rdram = s.rdram.clone();
+        }
+        self.rdram = rdram;
         self.code_lines = code_lines;
         self.dirty_lines = dirty;
+        self.journal = journal;
+        self.logged = logged;
     }
 
     pub fn state_bytes(&self) -> Vec<u8> {

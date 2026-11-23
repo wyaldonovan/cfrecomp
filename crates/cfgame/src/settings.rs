@@ -133,14 +133,17 @@ fn player(v: &Value, p: usize, into: &mut PlayerControls, n: &mut Vec<String>) {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Online {
+    /// Choose the input delay from the ping (recommended).
+    pub auto_delay: bool,
     /// Frames each player's input waits before it takes effect online
-    /// (0 to 4): more hides more lag, less feels quicker.
+    /// (0 to 4) when not chosen from the ping: more hides more lag, less
+    /// feels quicker.
     pub input_delay: u8,
 }
 
 impl Default for Online {
     fn default() -> Self {
-        Online { input_delay: 2 }
+        Online { auto_delay: true, input_delay: 2 }
     }
 }
 
@@ -281,7 +284,8 @@ impl Settings {
             field(g, "game", "move_lists", &mut s.game.move_lists, |_| true, n);
         }
         if let Some(o) = section(&t, "online", n) {
-            unknown(o, "online", &["input_delay"], n);
+            unknown(o, "online", &["auto_delay", "input_delay"], n);
+            field(o, "online", "auto_delay", &mut s.online.auto_delay, |_| true, n);
             field(o, "online", "input_delay", &mut s.online.input_delay, |d| *d <= 4, n);
         }
         if let Some(x) = section(&t, "text", n) {

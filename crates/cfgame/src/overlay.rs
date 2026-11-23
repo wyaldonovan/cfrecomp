@@ -220,8 +220,10 @@ impl Menu {
                     }
                 });
                 ui.add_space(6.0);
-                ui.add(egui::Slider::new(&mut s.online.input_delay, 0..=4).text("Input delay (frames)"));
+                ui.checkbox(&mut s.online.auto_delay, "Choose the input delay from the ping (recommended)");
+                ui.add_enabled(!s.online.auto_delay, egui::Slider::new(&mut s.online.input_delay, 0..=4).text("Input delay (frames)"));
                 ui.small("More delay hides more lag; less feels quicker. Each player picks their own.");
+                ui.small("Online you play with Player 1's controls (Controls page), whichever side you are.");
             }
             View::Preparing => {
                 ui.label("Finding your address on the internet...");

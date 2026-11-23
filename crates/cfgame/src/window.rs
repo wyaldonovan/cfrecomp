@@ -297,7 +297,7 @@ impl App {
             self.apply_video(&s.video);
         }
         self.audio.volume = s.audio.volume as f32 / 100.0;
-        self.lobby.set_input_delay(s.online.input_delay as usize);
+        self.lobby.set_input_delay((!s.online.auto_delay).then_some(s.online.input_delay as usize));
         if let Some(gpu) = self.gpu.as_mut() {
             gpu.renderer.set_text_replacement(s.text.replace);
         }
@@ -310,7 +310,11 @@ impl App {
     fn act(&mut self, action: Option<MenuAction>) {
         match action {
             Some(MenuAction::Resume) => self.menu.toggle(),
-            Some(MenuAction::Quit) => self.quit = true,
+            Some(MenuAction::Quit) => {
+                // Tell the other player, if online.
+                self.lobby.cancel();
+                self.quit = true;
+            }
             Some(MenuAction::Changed(s)) => self.apply(s),
             Some(MenuAction::Host) => {
                 if self.playing() {
@@ -327,7 +331,7 @@ impl App {
                 }
             }
             Some(MenuAction::Rematch) => self.lobby.rematch(),
-            Some(MenuAction::LeaveOnline) => self.lobby.cancel(),
+            Some(MenuAction::LeaveOnline) => self.lobby.leave(),
             None => {}
         }
     }
@@ -449,6 +453,16 @@ impl App {
         self.audio.push(&out.samples, out.sample_rate);
         self.draw(Some(&out), Ui::None);
         self.last = Some((out.vi, out.fb));
+    }
+
+    /// Runs a frame if one is due, keeping the 59.94 Hz pace.
+    fn frame_if_due(&mut self) {
+        let now = Instant::now();
+        if now >= self.next_frame {
+            self.frame();
+            // Never try to catch up more than a few frames.
+            self.next_frame = (self.next_frame + FRAME).max(now - FRAME * 3);
+        }
     }
 
     /// One online frame: never paused (the menu over it sends no input),
@@ -636,7 +650,10 @@ impl ApplicationHandler for App {
             }
         }
         match event {
-            WindowEvent::CloseRequested => el.exit(),
+            WindowEvent::CloseRequested => {
+                self.lobby.cancel();
+                el.exit();
+            }
             WindowEvent::Resized(size) => {
                 let scale = self.scale_now((size.width, size.height));
                 if let Some(gpu) = self.gpu.as_mut() {
@@ -683,14 +700,7 @@ impl ApplicationHandler for App {
                 self.keys.clear();
                 self.held.clear();
             }
-            WindowEvent::RedrawRequested => {
-                let now = Instant::now();
-                if now >= self.next_frame {
-                    self.frame();
-                    // Never try to catch up more than a few frames.
-                    self.next_frame = (self.next_frame + FRAME).max(now - FRAME * 3);
-                }
-            }
+            WindowEvent::RedrawRequested => self.frame_if_due(),
             _ => {}
         }
     }
@@ -700,9 +710,16 @@ impl ApplicationHandler for App {
             el.exit();
             return;
         }
-        if let Some(w) = &self.window {
+        if self.window.is_some() {
             if Instant::now() >= self.next_frame {
-                w.request_redraw();
+                if self.lobby.playing() {
+                    // Online the game never waits on a redraw: Windows sends
+                    // none to a minimised window, which would stop the match
+                    // for both players (a pause by other means).
+                    self.frame_if_due();
+                } else if let Some(w) = &self.window {
+                    w.request_redraw();
+                }
             }
             el.set_control_flow(ControlFlow::WaitUntil(self.next_frame));
         }
@@ -713,8 +730,8 @@ impl ApplicationHandler for App {
 pub fn run(opts: Options) -> Result<(), String> {
     let el = EventLoop::new().map_err(|e| e.to_string())?;
     let lobby = crate::lobby::Lobby::new(
-        netplay::Hello { protocol: netplay::PROTOCOL, build: env!("CARGO_PKG_VERSION").into(), rom: [0; 32], key: 0 },
-        opts.settings.online.input_delay as usize,
+        netplay::Hello { protocol: netplay::PROTOCOL, build: env!("CFGAME_BUILD").into(), rom: [0; 32], key: 0 },
+        (!opts.settings.online.auto_delay).then_some(opts.settings.online.input_delay as usize),
         opts.settings_path.parent().map(|p| p.to_path_buf()).unwrap_or_default(),
     );
     let mut app = App {

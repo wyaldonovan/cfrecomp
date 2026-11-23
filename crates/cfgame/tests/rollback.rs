@@ -114,13 +114,14 @@ fn ggrs_sync_test_over_a_vs_match() {
         .with_input_delay(0)
         .start_synctest_session()
         .unwrap();
+    let mut ring = cfgame::online::Ring::default();
     for f in 0..2700u64 {
         let pads = net_pads(&s, f);
         for (h, p) in pads.iter().enumerate() {
             session.add_local_input(h, *p).unwrap();
         }
         let requests = session.advance_frame().unwrap_or_else(|e| panic!("frame {f}: {e}"));
-        cfgame::online::handle(requests, &mut m, &mut jit, 1);
+        cfgame::online::handle(requests, &mut m, &mut jit, &mut ring, 1);
     }
     assert!(cfgame::online::fighting(&m), "the run reached the fight");
 }
@@ -191,14 +192,63 @@ fn a_rematch_after_the_fight_works_online() {
     }
     assert!(fought, "the scripted match had a fight");
     assert!(!fighting(&m), "back at character select after the match");
-    // Both pick (Start), then wait for the second fight.
+    // Without Start nobody picks: no second fight in that time.
+    let at_select = m.snapshot();
+    let first = s.length();
+    for _ in 0..3000 {
+        step(&mut m, &mut jit, [NetPad::default(); 2]);
+    }
+    assert!(!fighting(&m), "no fight without picking");
+    // Both pick with Start, then the second fight starts.
+    m.restore(&at_select);
     let start = |f: u64, at: u64| if (at..at + 4).contains(&f) { n64types::buttons::START } else { 0 };
-    let mut f = s.length();
-    let first = f;
+    let mut f = first;
     while !fighting(&m) {
         let p = [NetPad { buttons: start(f, first + 60), ..Default::default() }, NetPad { buttons: start(f, first + 160), ..Default::default() }];
         step(&mut m, &mut jit, p);
         f += 1;
         assert!(f < first + 3000, "no second fight");
     }
+}
+
+/// What rollback costs mid-fight: saving a frame must stay well under a
+/// millisecond and a half, restoring under two (16.7 ms is the whole frame).
+#[test]
+#[ignore]
+fn rollback_costs_fit_in_a_frame() {
+    use cfgame::online::{step, Ring};
+    let s = vs_match();
+    let (mut m, mut jit) = boot(&s);
+    for f in 0..3000 {
+        step(&mut m, &mut jit, net_pads(&s, f));
+    }
+    let mut ring = Ring::default();
+    for f in 0..16 {
+        ring.save(f, &m);
+    }
+    let n = 200;
+    let t = std::time::Instant::now();
+    for f in 0..n {
+        ring.save(f, &m);
+    }
+    let save = t.elapsed() / n as u32;
+    let snap = ring.get(3).unwrap().clone();
+    let t = std::time::Instant::now();
+    for _ in 0..n {
+        m.restore(&snap);
+    }
+    let restore = t.elapsed() / n as u32;
+    let t = std::time::Instant::now();
+    for f in 3000..3000 + n as u64 {
+        step(&mut m, &mut jit, net_pads(&s, f));
+    }
+    let frame = t.elapsed() / n as u32;
+    let t = std::time::Instant::now();
+    for _ in 0..n {
+        cfgame::online::checksum(&m);
+    }
+    let sum = t.elapsed() / n as u32;
+    println!("save {save:?}  restore {restore:?}  frame {frame:?}  checksum {sum:?}");
+    assert!(save < std::time::Duration::from_micros(1500), "save {save:?}");
+    assert!(restore < std::time::Duration::from_millis(2), "restore {restore:?}");
 }

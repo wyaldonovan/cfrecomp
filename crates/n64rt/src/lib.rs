@@ -18,7 +18,7 @@ mod sp;
 mod vi;
 
 pub use boot::BootError;
-pub use bus::N64Bus;
+pub use bus::{BusSnapshot, N64Bus};
 pub use n64types::{OsTask, PadState, Ucode, ViSnapshot};
 pub use rsp_gfx::DrawList;
 
@@ -103,7 +103,7 @@ pub struct Machine {
 #[derive(Clone)]
 pub struct Snapshot {
     cpu: Cpu,
-    bus: N64Bus,
+    bus: BusSnapshot,
     frame: u64,
     idle_skipped: u64,
     idle_cache: idle::IdleCache,
@@ -121,6 +121,16 @@ impl Machine {
             idle_cache: self.idle_cache.clone(),
             idle_last: self.idle_last,
         }
+    }
+
+    /// `snapshot` into an existing one, reusing its buffers.
+    pub fn snapshot_into(&self, s: &mut Snapshot) {
+        s.cpu.clone_from(&self.cpu);
+        self.bus.snapshot_into(&mut s.bus);
+        s.frame = self.frame;
+        s.idle_skipped = self.idle_skipped;
+        s.idle_cache.clone_from(&self.idle_cache);
+        s.idle_last = self.idle_last;
     }
 
     /// Puts back a snapshot (see `N64Bus::restore_from` for compiled code).

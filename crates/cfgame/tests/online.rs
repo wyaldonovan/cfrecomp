@@ -42,8 +42,9 @@ fn connect() -> (netplay::Link, netplay::Link) {
 
 fn session(link: netplay::Link, role: Role, dir: &std::path::Path) -> Session {
     let peer = link.peer();
-    let lossy = netplay::Lossy::new(link, Duration::from_millis(30), Duration::from_millis(10), 0.02, role.player() as u64 + 7);
-    Session::new(lossy, peer, role, 2, dir.to_path_buf()).unwrap()
+    // A poor connection and a short input delay: rollbacks all the time.
+    let lossy = netplay::Lossy::new(link, Duration::from_millis(50), Duration::from_millis(20), 0.03, role.player() as u64 + 7);
+    Session::new(lossy, peer, role, 1, dir.to_path_buf()).unwrap()
 }
 
 struct Side {
@@ -112,6 +113,22 @@ fn two_games_stay_identical_over_a_bad_connection() {
     }
     assert!(compared > 250);
     assert!(cfgame::online::fighting(&host.m), "the match reached the fight");
+    // Rollback happens only on a wrong guess of the other side's input,
+    // which this script, holding inputs steady, makes now and then; the
+    // sync test covers rolling back every frame.
+    assert!(host.s.resimulated + join.s.resimulated > 50, "rollbacks happened: {} and {}", host.s.resimulated, join.s.resimulated);
+    println!("frames re-simulated: host {}, joiner {}", host.s.resimulated, join.s.resimulated);
+    // A third game, offline, fed the inputs the two settled on, matches.
+    let (mut m, mut jit) = boot();
+    for k in 1..goal - 30 {
+        let pads = host.s.inputs[&k];
+        assert_eq!(Some(&pads), join.s.inputs.get(&k), "both settled on the same inputs at {k}");
+        cfgame::online::step(&mut m, &mut jit, pads);
+        assert_eq!(m.frame, k);
+        if k % 50 == 0 {
+            assert_eq!(Some(&cfgame::online::checksum(&m)), a.get(&k), "offline replay differs at {k}");
+        }
+    }
 }
 
 /// A game corrupted on one side is caught within a second, the session

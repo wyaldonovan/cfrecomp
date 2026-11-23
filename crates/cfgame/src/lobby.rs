@@ -45,7 +45,8 @@ pub enum View {
 pub struct Lobby {
     state: State,
     hello: Hello,
-    input_delay: usize,
+    /// Input delay in frames, or `None` to choose it from the ping.
+    input_delay: Option<usize>,
     report_dir: PathBuf,
 }
 
@@ -58,17 +59,19 @@ fn prepare_host() -> Prepared {
     let key = netplay::random_key();
     match netplay::public_addr(&socket, netplay::STUN_SERVERS, std::time::Duration::from_secs(2)) {
         Ok(public) => Ok((socket, JoinCode { public, lan, key }, None)),
-        Err(_) => Ok((
+        Err(_) if !lan.ip().is_loopback() => Ok((
             socket,
             JoinCode { public: lan, lan, key },
             Some("Your public address could not be found, so this code only works for a player on your own network.".into()),
         )),
+        Err(_) => Err("This computer does not seem to be connected to a network.".into()),
     }
 }
 
 impl Lobby {
-    /// `hello` is this game's build and ROM (its key is set per session).
-    pub fn new(hello: Hello, input_delay: usize, report_dir: PathBuf) -> Lobby {
+    /// `hello` is this game's build and ROM (its key is set per session);
+    /// `input_delay` in frames, `None` to choose it from the ping.
+    pub fn new(hello: Hello, input_delay: Option<usize>, report_dir: PathBuf) -> Lobby {
         Lobby { state: State::Off, hello, input_delay, report_dir }
     }
 
@@ -77,7 +80,7 @@ impl Lobby {
         self.hello.rom = rom;
     }
 
-    pub fn set_input_delay(&mut self, frames: usize) {
+    pub fn set_input_delay(&mut self, frames: Option<usize>) {
         self.input_delay = frames;
     }
 
@@ -134,10 +137,10 @@ impl Lobby {
                 Err(std::sync::mpsc::TryRecvError::Empty) => (State::Preparing(rx), None),
                 Err(_) => (State::Failed("Hosting stopped unexpectedly.".into()), None),
             },
-            State::Hosting { mut conn, code, note, status } => match conn.poll() {
+            State::Hosting { mut conn, code, note, .. } => match conn.poll() {
                 Status::Connected => self.begin(conn, code, Role::Host),
                 Status::Failed(e) => (State::Failed(e), None),
-                Status::Waiting(_) => (State::Hosting { conn, code, note, status }, None),
+                Status::Waiting(w) => (State::Hosting { conn, code, note, status: w }, None),
             },
             State::Joining { mut conn, code, .. } => match conn.poll() {
                 Status::Connected => self.begin(conn, code, Role::Join),
@@ -151,10 +154,11 @@ impl Lobby {
     }
 
     fn begin(&self, conn: Connecting, code: JoinCode, role: Role) -> (State, Option<Role>) {
+        let delay = self.input_delay.unwrap_or_else(|| crate::online::auto_delay(conn.ping_ms()));
         let Some(link) = conn.into_link() else {
             return (State::Failed("The connection was lost while starting.".into()), None);
         };
-        match Session::from_link(link, role, self.input_delay, self.report_dir.clone()) {
+        match Session::from_link(link, role, delay, self.report_dir.clone()) {
             Ok(s) => (State::Playing { session: Box::new(s), code }, Some(role)),
             Err(e) => (State::Failed(format!("Could not start the match: {e}")), None),
         }
@@ -200,6 +204,16 @@ impl Lobby {
             State::Ended { again: Some(Again::Host { socket, code }), .. } => self.start_host(socket, code, None),
             State::Ended { again: Some(Again::Join { socket, code }), .. } => self.start_join(socket, code),
             other => self.state = other,
+        }
+    }
+
+    /// Leaves from the menu: a running session ends (telling the other
+    /// player) with Rematch still offered; anything else goes offline.
+    pub fn leave(&mut self) {
+        if self.playing() {
+            self.end(End::Quit);
+        } else {
+            self.cancel();
         }
     }
 

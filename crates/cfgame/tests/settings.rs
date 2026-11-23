@@ -221,6 +221,7 @@ fn an_unknown_pad_button_binding_is_dropped() {
 #[test]
 fn online_input_delay_defaults_saves_and_checks() {
     assert_eq!(Settings::default().online.input_delay, 2);
+    assert!(Settings::default().online.auto_delay, "chosen from ping unless set");
     let p = temp("online", None);
     let mut s = Settings::default();
     s.online.input_delay = 3;

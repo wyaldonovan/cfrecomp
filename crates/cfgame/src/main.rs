@@ -409,8 +409,8 @@ fn online(args: &Args, m: &mut Machine, exec: &mut dyn Executor, rom: [u8; 32]) 
         eprintln!("cfgame: --host and --join need --script");
         return ExitCode::from(2);
     };
-    let hello = netplay::Hello { protocol: netplay::PROTOCOL, build: env!("CARGO_PKG_VERSION").into(), rom, key: 0 };
-    let mut lobby = Lobby::new(hello, args.delay, std::env::current_dir().unwrap_or_default());
+    let hello = netplay::Hello { protocol: netplay::PROTOCOL, build: env!("CFGAME_BUILD").into(), rom, key: 0 };
+    let mut lobby = Lobby::new(hello, Some(args.delay), std::env::current_dir().unwrap_or_default());
     if let Some(code) = &args.join {
         if let Err(e) = lobby.join(code) {
             eprintln!("cfgame: {e}");

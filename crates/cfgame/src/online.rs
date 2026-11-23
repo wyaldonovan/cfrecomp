@@ -14,7 +14,9 @@ pub struct GgrsConfig;
 impl Config for GgrsConfig {
     type Input = NetPad;
     type InputPredictor = PredictRepeatLast;
-    type State = Snapshot;
+    /// The slot in our `Ring` holding the frame's snapshot (the snapshots
+    /// themselves are reused, not handed to GGRS).
+    type State = usize;
     type Address = std::net::SocketAddr;
 }
 
@@ -89,6 +91,34 @@ pub fn checksum(m: &Machine) -> u128 {
     ((a as u128) << 64) | b as u128
 }
 
+/// Snapshots for rollback, reused frame after frame: GGRS keeps at most
+/// the prediction window plus two, so a ring of 16 is never overrun.
+pub struct Ring {
+    slots: Vec<Option<Snapshot>>,
+}
+
+impl Default for Ring {
+    fn default() -> Ring {
+        Ring { slots: (0..16).map(|_| None).collect() }
+    }
+}
+
+impl Ring {
+    /// Saves the machine into frame `frame`'s slot; returns the slot.
+    pub fn save(&mut self, frame: i32, m: &Machine) -> usize {
+        let i = frame.rem_euclid(self.slots.len() as i32) as usize;
+        match &mut self.slots[i] {
+            Some(s) => m.snapshot_into(s),
+            empty => *empty = Some(m.snapshot()),
+        }
+        i
+    }
+
+    pub fn get(&self, slot: usize) -> Option<&Snapshot> {
+        self.slots.get(slot).and_then(Option::as_ref)
+    }
+}
+
 /// Carries out GGRS's requests in order. Returns the output of the last
 /// frame advanced (the one to show and hear); frames re-simulated before it
 /// are not drawn and their sound is dropped. `check_every` frames get a
@@ -97,9 +127,10 @@ pub fn handle(
     requests: Vec<GgrsRequest<GgrsConfig>>,
     m: &mut Machine,
     exec: &mut dyn Executor,
+    ring: &mut Ring,
     check_every: i32,
 ) -> Option<FrameOut> {
-    handle_with(requests, m, exec, check_every, &mut |_, _| {})
+    handle_with(requests, m, exec, ring, check_every, &mut |_, _| {})
 }
 
 /// `handle`, calling `after` with the machine and the inputs after every
@@ -108,6 +139,7 @@ pub fn handle_with(
     requests: Vec<GgrsRequest<GgrsConfig>>,
     m: &mut Machine,
     exec: &mut dyn Executor,
+    ring: &mut Ring,
     check_every: i32,
     after: &mut dyn FnMut(&Machine, [NetPad; 2]),
 ) -> Option<FrameOut> {
@@ -116,11 +148,12 @@ pub fn handle_with(
         match r {
             GgrsRequest::SaveGameState { cell, frame } => {
                 let sum = (frame % check_every.max(1) == 0).then(|| checksum(m));
-                cell.save(frame, Some(m.snapshot()), sum);
+                let slot = ring.save(frame, m);
+                cell.save(frame, Some(slot), sum);
             }
             GgrsRequest::LoadGameState { cell, .. } => {
-                if let Some(s) = cell.load() {
-                    m.restore(&s);
+                if let Some(s) = cell.load().and_then(|slot| ring.get(slot)) {
+                    m.restore(s);
                 }
             }
             GgrsRequest::AdvanceFrame { inputs } => {
@@ -189,6 +222,28 @@ pub struct Tick {
     pub ended: Option<End>,
 }
 
+/// Input delay chosen from the round trip: about one frame per 33 ms, so
+/// the other player's input usually arrives before it is needed and
+/// rollbacks stay rare (2 when the ping is not known yet).
+pub fn auto_delay(ping_ms: Option<u32>) -> usize {
+    match ping_ms {
+        None => 2,
+        Some(p) => ((p as f32 / 33.4).round() as usize).clamp(1, 3),
+    }
+}
+
+/// The most frames this machine waits in a row for the other to catch up,
+/// whatever the other side claims.
+pub const MAX_SKIP: u32 = 4;
+
+/// Frames to wait after GGRS recommends waiting `add` more.
+pub fn capped_skip(current: u32, add: u32) -> u32 {
+    current.saturating_add(add).min(MAX_SKIP).max(current)
+}
+
+/// How long the two games may take to synchronise once connected.
+pub const SYNC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// Inputs kept for a desync report.
 const LOG_FRAMES: usize = 600;
 
@@ -203,8 +258,16 @@ pub struct Session {
     log: std::collections::VecDeque<(u64, [NetPad; 2])>,
     report_dir: std::path::PathBuf,
     ping: Option<u32>,
+    ring: Ring,
+    started: std::time::Instant,
+    sync_timeout: std::time::Duration,
     /// When set, the checksum after every frame run, by frame (for tests).
     pub trace: Option<std::collections::BTreeMap<u64, u128>>,
+    /// With `trace`: the inputs each frame ran with, by the same frame.
+    pub inputs: std::collections::BTreeMap<u64, [NetPad; 2]>,
+    /// Frames run again after a rollback.
+    pub resimulated: u64,
+    newest: u64,
 }
 
 impl Session {
@@ -237,6 +300,12 @@ impl Session {
             log: Default::default(),
             report_dir,
             ping: None,
+            inputs: Default::default(),
+            resimulated: 0,
+            newest: 0,
+            ring: Ring::default(),
+            started: std::time::Instant::now(),
+            sync_timeout: SYNC_TIMEOUT,
             trace: None,
         })
     }
@@ -271,16 +340,15 @@ impl Session {
         self.bye.map(|b| b.into_socket())
     }
 
-    /// Tells the other player this one is leaving.
-    pub fn leave(&mut self) {
-        if let Some(b) = &self.bye {
-            b.say_bye();
-        }
+    /// How long synchronising may take before the session counts as lost.
+    pub fn set_sync_timeout(&mut self, t: std::time::Duration) {
+        self.sync_timeout = t;
     }
 
-    /// One frame's work: network, events, this player's input, and the
-    /// frames GGRS asks for. Call once per display frame.
-    pub fn tick(&mut self, local: NetPad, m: &mut Machine, exec: &mut dyn Executor) -> Tick {
+    /// The network side of a tick: messages, events, the other player
+    /// leaving, synchronising taking too long. Returns why the session
+    /// ended, if it did.
+    pub fn poll(&mut self) -> Option<End> {
         self.p2p.poll_remote_clients();
         let mut ended = None;
         let events: Vec<_> = self.p2p.events().collect();
@@ -291,13 +359,30 @@ impl Session {
                     let report = self.write_report(frame, local_checksum, remote_checksum);
                     ended = Some(End::Desync { frame, report });
                 }
-                ggrs::GgrsEvent::WaitRecommendation { skip_frames } => self.skip += skip_frames,
+                ggrs::GgrsEvent::WaitRecommendation { skip_frames } => self.skip = capped_skip(self.skip, skip_frames),
                 _ => {}
             }
         }
         if self.left.load(std::sync::atomic::Ordering::Relaxed) {
             ended = ended.or(Some(End::Left));
         }
+        if self.synchronizing() && self.started.elapsed() > self.sync_timeout {
+            ended = ended.or(Some(End::Dropped));
+        }
+        ended
+    }
+
+    /// Tells the other player this one is leaving.
+    pub fn leave(&mut self) {
+        if let Some(b) = &self.bye {
+            b.say_bye();
+        }
+    }
+
+    /// One frame's work: network, events, this player's input, and the
+    /// frames GGRS asks for. Call once per display frame.
+    pub fn tick(&mut self, local: NetPad, m: &mut Machine, exec: &mut dyn Executor) -> Tick {
+        let ended = self.poll();
         if ended.is_some() || self.synchronizing() {
             return Tick { out: None, ended };
         }
@@ -313,9 +398,13 @@ impl Session {
             Err(ggrs::GgrsError::PredictionThreshold) => return Tick { out: None, ended: None },
             Err(_) => return Tick { out: None, ended: Some(End::Dropped) },
         };
-        let (log, trace) = (&mut self.log, &mut self.trace);
-        let out = handle_with(requests, m, exec, CHECK_EVERY, &mut |m, pads| {
+        let (log, trace, inputs, resim, newest) = (&mut self.log, &mut self.trace, &mut self.inputs, &mut self.resimulated, &mut self.newest);
+        let out = handle_with(requests, m, exec, &mut self.ring, CHECK_EVERY, &mut |m, pads| {
             let f = m.frame;
+            if f <= *newest {
+                *resim += 1;
+            }
+            *newest = (*newest).max(f);
             while log.back().is_some_and(|(g, _)| *g >= f) {
                 log.pop_back();
             }
@@ -325,6 +414,7 @@ impl Session {
             }
             if let Some(t) = trace.as_mut() {
                 t.insert(f, checksum(m));
+                inputs.insert(f, pads);
             }
         });
         Tick { out, ended: None }
@@ -337,7 +427,7 @@ impl Session {
         let path = self.report_dir.join(format!("desync-{secs}-{}.txt", self.role.player() + 1));
         let mut t = format!(
             "Clay Fighter online desync report\nbuild {}\nrole {:?}\nframe {frame}\nlocal checksum  {local:032x}\nremote checksum {remote:032x}\n\nframe: p1 buttons x y | p2 buttons x y\n",
-            env!("CARGO_PKG_VERSION"),
+            env!("CFGAME_BUILD"),
             self.role
         );
         for (f, p) in &self.log {
