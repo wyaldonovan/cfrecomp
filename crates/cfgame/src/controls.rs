@@ -118,7 +118,10 @@ impl Input {
     pub fn label(&self) -> String {
         match self {
             Input::Key(k) => k.strip_prefix("Key").or_else(|| k.strip_prefix("Digit")).unwrap_or(k).to_string(),
-            Input::Pad(b) => format!("Pad {b}"),
+            Input::Pad(b) => match b.strip_prefix("Raw") {
+                Some(n) => format!("Pad button {n}"),
+                None => format!("Pad {b}"),
+            },
         }
     }
 }
@@ -272,6 +275,61 @@ impl Controls {
     pub fn inputs(&self, player: usize, control: Control) -> Vec<&Input> {
         self.players[player.min(1)].bindings.iter().filter(|(c, _)| *c == control).map(|(_, i)| i).collect()
     }
+}
+
+/// What the game knows of a connected gamepad, to choose which to use.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PadInfo {
+    pub id: usize,
+    pub vid: Option<u16>,
+    pub pid: Option<u16>,
+    /// gilrs knows its layout (buttons and sticks by name).
+    pub mapped: bool,
+}
+
+/// The gamepads to use: all of them, layout known or not (an unknown one
+/// plays by button number), except an unknown device that is a raw copy
+/// of a known one with the same vendor and product (some pads show up
+/// twice: the GameSir's raw twin read its sticks pinned at full tilt).
+pub fn usable_pads(pads: &[PadInfo]) -> Vec<usize> {
+    pads.iter()
+        .filter(|p| {
+            p.mapped || p.vid.is_none() || p.pid.is_none() || !pads.iter().any(|q| q.mapped && q.vid == p.vid && q.pid == p.pid)
+        })
+        .map(|p| p.id)
+        .collect()
+}
+
+/// What a gamepad button does in the menu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MenuKey {
+    /// Opens or closes the menu (Back / View / Select, or the guide button).
+    Toggle,
+    Up,
+    Down,
+    Left,
+    Right,
+    /// Presses the highlighted item (A).
+    Choose,
+    /// One page back, or closes the menu (B).
+    Back,
+}
+
+/// The menu keys among buttons just pressed (gilrs names).
+pub fn menu_keys(pressed: &[String]) -> Vec<MenuKey> {
+    pressed
+        .iter()
+        .filter_map(|b| match b.as_str() {
+            "Select" | "Mode" => Some(MenuKey::Toggle),
+            "DPadUp" => Some(MenuKey::Up),
+            "DPadDown" => Some(MenuKey::Down),
+            "DPadLeft" => Some(MenuKey::Left),
+            "DPadRight" => Some(MenuKey::Right),
+            "South" => Some(MenuKey::Choose),
+            "East" => Some(MenuKey::Back),
+            _ => None,
+        })
+        .collect()
 }
 
 /// The keys held now, by winit `KeyCode` name.

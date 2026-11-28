@@ -291,3 +291,43 @@ fn the_only_gamepad_goes_to_player_1() {
     c.players[1].pad = Some(3);
     assert_eq!(c.adopt(&[3]), None);
 }
+
+/// Every connected gamepad is used, layout known or not (an unknown one
+/// plays by button number), except an unknown device that is a raw copy of
+/// a known one with the same vendor and product (the GameSir's twin).
+#[test]
+fn gamepads_without_a_known_layout_are_used() {
+    let pad = |id, vid, pid, mapped| PadInfo { id, vid, pid, mapped };
+    // A lone generic pad: used.
+    assert_eq!(usable_pads(&[pad(0, Some(0x0079), Some(0x0006), false)]), vec![0]);
+    // A known pad and its unknown twin: only the known one.
+    assert_eq!(usable_pads(&[pad(0, Some(0x3537), Some(0x1093), true), pad(1, Some(0x3537), Some(0x1093), false)]), vec![0]);
+    // A known pad and an unrelated unknown one: both.
+    assert_eq!(usable_pads(&[pad(0, Some(0x045e), Some(0x028e), true), pad(3, Some(0x0810), Some(0x0001), false)]), vec![0, 3]);
+    // Unknown ids: no twin judged, used.
+    assert_eq!(usable_pads(&[pad(0, None, None, true), pad(1, None, None, false)]), vec![0, 1]);
+}
+
+/// A button gilrs cannot name is bound and shown by its number.
+#[test]
+fn raw_buttons_are_named_by_number() {
+    assert_eq!(Input::Pad("Raw7".into()).label(), "Pad button 7");
+    let mut g = held(&["Raw7"]);
+    g.left = (0.0, 0.0);
+    let mut c = Controls::default();
+    c.bind(0, Control::A, Input::Pad("Raw7".into()));
+    assert_eq!(pads(&c, &KeySet::default(), &[(0, g)]).0[0].buttons & buttons::A, buttons::A);
+}
+
+/// The menu answers a controller: Back (View / Select) or the guide button
+/// opens and closes it, the d-pad moves, A chooses, B goes back.
+#[test]
+fn a_controller_drives_the_menu() {
+    use MenuKey::*;
+    let keys = |names: &[&str]| menu_keys(&names.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+    assert_eq!(keys(&["Select"]), vec![Toggle]);
+    assert_eq!(keys(&["Mode"]), vec![Toggle]);
+    assert_eq!(keys(&["DPadDown", "DPadUp", "DPadLeft", "DPadRight"]), vec![Down, Up, Left, Right]);
+    assert_eq!(keys(&["South", "East"]), vec![Choose, Back]);
+    assert_eq!(keys(&["West", "Raw3"]), Vec::<MenuKey>::new());
+}

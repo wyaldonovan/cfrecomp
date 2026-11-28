@@ -186,3 +186,34 @@ fn the_online_page_lists_players_and_challenges() {
     assert!(matches!(h.click("Challenge"), Some(MenuAction::Challenge(k)) if k == "3f2a0000"), "only Bob can be challenged");
     assert!(matches!(h.click("Accept"), Some(MenuAction::Accept(id)) if id == "id1"));
 }
+
+/// What a controller sends the menu (Tab to move, Space to choose, as the
+/// window turns the d-pad and A into) works, starting on Resume: down to Online and choose it;
+/// back (B) returns to the main page.
+#[test]
+fn the_menu_works_without_a_mouse() {
+    let mut h = Harness::new();
+    for _ in 0..3 {
+        h.frame(Vec::new());
+    }
+    let key = |key, shift: bool| egui::Event::Key {
+        key,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: if shift { egui::Modifiers::SHIFT } else { egui::Modifiers::NONE },
+    };
+    // The menu opens with Resume highlighted: one step down is Online.
+    h.menu.toggle();
+    h.menu.toggle();
+    h.frame(Vec::new());
+    h.frame(vec![key(egui::Key::Tab, false)]);
+    let a = h.frame(vec![key(egui::Key::Space, false)]);
+    let a = a.or(h.frame(Vec::new()));
+    assert!(matches!(a, Some(MenuAction::EnterLobby)), "{a:?}");
+    assert_eq!(h.menu.page(), Page::Online);
+    assert!(h.menu.back(), "B goes back a page");
+    assert_eq!(h.menu.page(), Page::Main);
+    assert!(!h.menu.back(), "on the main page B has nowhere to go back to");
+}
+

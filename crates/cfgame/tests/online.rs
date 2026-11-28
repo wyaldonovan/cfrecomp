@@ -23,7 +23,7 @@ fn connect() -> (netplay::Link, netplay::Link) {
     let hs = netplay::bind_any().unwrap();
     let port = hs.local_addr().unwrap().port();
     let key = netplay::random_key();
-    let hello = |key| netplay::Hello { protocol: netplay::PROTOCOL, build: "test".into(), rom: rom().identity(), key };
+    let hello = |key| netplay::Hello { protocol: netplay::PROTOCOL, build: "test".into(), rom: rom().identity(), key, name: String::new() };
     let mut h = netplay::host(hs, hello(key));
     let here = std::net::SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, port);
     let code = netplay::JoinCode { public: here, lan: here, key };

@@ -76,20 +76,39 @@ const PAD_BUTTONS: [gilrs::Button; 19] = {
     ]
 };
 
-/// A connected gamepad gilrs knows the layout of. One it has no mapping
-/// for (a second, raw view of a controller, say) has unnamed buttons and
-/// sticks that can read pinned at full deflection: it is left out.
-fn usable(g: &gilrs::Gamepad) -> bool {
-    g.is_connected() && g.mapping_source() != gilrs::MappingSource::None
+/// The newest SDL controller database (zlib licence), added to the one
+/// gilrs carries, so more pads have a known layout.
+const CONTROLLER_DB: &str = include_str!("../controllers/gamecontrollerdb.txt");
+
+/// A button's name for bindings: its gilrs name, or "Raw<n>" for one gilrs
+/// cannot name (a pad without a known layout plays by button number).
+fn button_name(b: gilrs::Button, code: gilrs::ev::Code) -> String {
+    if b == gilrs::Button::Unknown {
+        format!("Raw{}", code.into_u32())
+    } else {
+        format!("{b:?}")
+    }
 }
 
 fn gamepad_state(g: &gilrs::Gamepad) -> GamepadState {
     use gilrs::Axis;
-    GamepadState {
-        pressed: PAD_BUTTONS.iter().filter(|b| g.is_pressed(**b)).map(|b| format!("{b:?}")).collect(),
-        left: (g.value(Axis::LeftStickX), g.value(Axis::LeftStickY)),
-        right: (g.value(Axis::RightStickX), g.value(Axis::RightStickY)),
+    let mut pressed: Vec<String> = PAD_BUTTONS.iter().filter(|b| g.is_pressed(**b)).map(|b| format!("{b:?}")).collect();
+    let named: Vec<gilrs::ev::Code> = PAD_BUTTONS.iter().filter_map(|b| g.button_code(*b)).collect();
+    for (code, data) in g.state().buttons() {
+        if data.is_pressed() && !named.contains(&code) {
+            pressed.push(format!("Raw{}", code.into_u32()));
+        }
     }
+    let mut left = (g.value(Axis::LeftStickX), g.value(Axis::LeftStickY));
+    if g.mapping_source() == gilrs::MappingSource::None {
+        // No known layout: the first two axes are the stick (y down on such pads).
+        let mut axes: Vec<(u32, f32)> = g.state().axes().map(|(c, d)| (c.into_u32(), d.value())).collect();
+        axes.sort_by_key(|(c, _)| *c);
+        if let [(_, x), (_, y), ..] = axes[..] {
+            left = (x, -y);
+        }
+    }
+    GamepadState { pressed, left, right: (g.value(Axis::RightStickX), g.value(Axis::RightStickY)) }
 }
 
 struct Gpu {
@@ -149,6 +168,8 @@ struct App {
     /// Whether each player's gamepad is connected (the bars name its buttons).
     bar_pads: [bool; 2],
     bar_cache: [crate::moves::BarCache; 2],
+    /// Keys for egui from a controller moving through the menu.
+    menu_events: Vec<egui::Event>,
     /// Online play: hosting, joining, the running session, its end.
     lobby: crate::lobby::Lobby,
     /// The machine just after power-on: online sessions start from it.
@@ -262,31 +283,63 @@ impl App {
     fn poll_gamepads(&mut self) -> (Vec<(usize, GamepadState)>, Vec<String>, Vec<(usize, String)>) {
         let Some(g) = self.gilrs.as_mut() else { return (Vec::new(), Vec::new(), Vec::new()) };
         let mut pressed = Vec::new();
+        let infos: Vec<crate::controls::PadInfo> = g
+            .gamepads()
+            .filter(|(_, p)| p.is_connected())
+            .map(|(id, p)| crate::controls::PadInfo {
+                id: usize::from(id),
+                vid: p.vendor_id(),
+                pid: p.product_id(),
+                mapped: p.mapping_source() != gilrs::MappingSource::None,
+            })
+            .collect();
+        let use_ids = crate::controls::usable_pads(&infos);
+        let usable = |id: usize| use_ids.contains(&id);
         let all: Vec<String> = g
             .gamepads()
             .filter(|(_, p)| p.is_connected())
-            .map(|(id, p)| format!("{} '{}'{}", usize::from(id) + 1, p.name(), if usable(&p) { "" } else { " (skipped: no layout known)" }))
+            .map(|(id, p)| {
+                let id = usize::from(id);
+                let ids = match (p.vendor_id(), p.product_id()) {
+                    (Some(v), Some(d)) => format!(" {v:04x}:{d:04x}"),
+                    _ => String::new(),
+                };
+                let how = if !usable(id) {
+                    " (skipped: a raw copy of a known pad)"
+                } else if p.mapping_source() == gilrs::MappingSource::None {
+                    " (layout unknown: buttons by number)"
+                } else {
+                    ""
+                };
+                format!("{} '{}'{ids}{how}", id + 1, p.name())
+            })
             .collect();
         if all != self.seen_pads {
             eprintln!("cfgame: gamepads: {}", if all.is_empty() { "none".to_string() } else { all.join(", ") });
             self.seen_pads = all;
         }
         while let Some(e) = g.next_event() {
-            if let gilrs::EventType::ButtonPressed(b, _) = e.event {
-                if b != gilrs::Button::Unknown && usable(&g.gamepad(e.id)) {
-                    pressed.push(format!("{b:?}"));
+            if let gilrs::EventType::ButtonPressed(b, code) = e.event {
+                if usable(usize::from(e.id)) {
+                    pressed.push(button_name(b, code));
                 }
             }
         }
-        let mut list: Vec<_> = g.gamepads().filter(|(_, p)| usable(p)).map(|(id, p)| (usize::from(id), gamepad_state(&p))).collect();
+        let mut list: Vec<_> = g.gamepads().filter(|(id, p)| p.is_connected() && usable(usize::from(*id))).map(|(id, p)| (usize::from(id), gamepad_state(&p))).collect();
         list.sort_by_key(|(id, _)| *id);
         let ids: Vec<usize> = list.iter().map(|(id, _)| *id).collect();
         self.rest.forget_missing(&ids);
         for (id, state) in &mut list {
             self.rest.filter(*id, state, self.settings.controls.deadzone);
         }
-        let mut names: Vec<(usize, String)> =
-            g.gamepads().filter(|(_, p)| usable(p)).map(|(id, p)| (usize::from(id), p.name().to_string())).collect();
+        let mut names: Vec<(usize, String)> = g
+            .gamepads()
+            .filter(|(id, p)| p.is_connected() && usable(usize::from(*id)))
+            .map(|(id, p)| {
+                let unknown = p.mapping_source() == gilrs::MappingSource::None;
+                (usize::from(id), format!("{}{}", p.name(), if unknown { " (buttons by number)" } else { "" }))
+            })
+            .collect();
         names.sort_by_key(|(id, _)| *id);
         (list, pressed, names)
     }
@@ -452,6 +505,7 @@ impl App {
             }
             Stage::Playing { .. } => {}
         }
+        self.controller_menu(&pressed);
         if self.menu.open && self.menu.waiting_for().is_some() {
             // A gamepad button can rebind.
             if let Some(b) = pressed.into_iter().next() {
@@ -528,6 +582,50 @@ impl App {
         }
         if s != self.settings {
             self.apply(s);
+        }
+    }
+
+    /// A controller in the menu: Back / View / Select or the guide button
+    /// opens and closes it (unless bound to a game control), and while it
+    /// is open the d-pad moves (Tab), A chooses (Space), B goes back.
+    fn controller_menu(&mut self, pressed: &[String]) {
+        use crate::controls::MenuKey;
+        if self.menu.waiting_for().is_some() {
+            return; // a button press is being bound
+        }
+        let bound_pads: Vec<Input> = self.settings.controls.players.iter().flat_map(|p| p.bindings.iter().map(|(_, i)| i.clone())).collect();
+        let bound = |name: &str| bound_pads.contains(&Input::Pad(name.into()));
+        for name in pressed {
+            let Some(&k) = crate::controls::menu_keys(std::slice::from_ref(name)).first() else { continue };
+            if k == MenuKey::Toggle {
+                if !bound(name) {
+                    self.toggle_menu();
+                }
+                continue;
+            }
+            if !self.menu.open {
+                continue;
+            }
+            let key = |key, shift: bool| egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: if shift { egui::Modifiers::SHIFT } else { egui::Modifiers::NONE },
+            };
+            match k {
+                MenuKey::Down => self.menu_events.push(key(egui::Key::Tab, false)),
+                MenuKey::Up => self.menu_events.push(key(egui::Key::Tab, true)),
+                MenuKey::Left => self.menu_events.push(key(egui::Key::ArrowLeft, false)),
+                MenuKey::Right => self.menu_events.push(key(egui::Key::ArrowRight, false)),
+                MenuKey::Choose => self.menu_events.push(key(egui::Key::Space, false)),
+                MenuKey::Back => {
+                    if !self.menu.back() {
+                        self.toggle_menu();
+                    }
+                }
+                MenuKey::Toggle => {}
+            }
         }
     }
 
@@ -620,7 +718,9 @@ impl App {
             // Larger windows get a larger menu.
             let ppp = window.scale_factor() as f32;
             self.egui_ctx.set_zoom_factor((h as f32 / ppp / 600.0).clamp(1.0, 3.0));
-            let raw = state.take_egui_input(window);
+            let mut raw = state.take_egui_input(window);
+            // A controller's moves in the menu, as keys egui understands.
+            raw.events.append(&mut self.menu_events);
             let settings = &self.settings;
             let menu = &mut self.menu;
             let (fighters, bar_pads, cache) = (self.fighters, self.bar_pads, &mut self.bar_cache);
@@ -851,6 +951,7 @@ pub fn run(opts: Options) -> Result<(), String> {
         fighters: [None; 2],
         bar_pads: [false; 2],
         bar_cache: Default::default(),
+        menu_events: Vec::new(),
         lobby,
         power_on: None,
         egui_state: None,
@@ -860,7 +961,7 @@ pub fn run(opts: Options) -> Result<(), String> {
         gpu: None,
         keys: KeySet::default(),
         held: KeySet::default(),
-        gilrs: gilrs::Gilrs::new().ok(),
+        gilrs: gilrs::GilrsBuilder::new().add_mappings(CONTROLLER_DB).build().ok(),
         rest: Default::default(),
         seen_pads: Vec::new(),
         next_frame: Instant::now(),
