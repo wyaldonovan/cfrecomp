@@ -961,7 +961,9 @@ pub fn run(opts: Options) -> Result<(), String> {
         gpu: None,
         keys: KeySet::default(),
         held: KeySet::default(),
-        gilrs: gilrs::GilrsBuilder::new().add_mappings(CONTROLLER_DB).build().ok(),
+        // A checkout with CRLF line endings would end each layout with
+        // "platform:Windows", which matches nothing: strip them.
+        gilrs: gilrs::GilrsBuilder::new().add_mappings(&CONTROLLER_DB.replace('', "")).build().ok(),
         rest: Default::default(),
         seen_pads: Vec::new(),
         next_frame: Instant::now(),
