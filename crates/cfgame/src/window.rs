@@ -231,6 +231,7 @@ impl App {
         let Some(gpu) = self.gpu.as_mut() else { return };
         gpu.renderer.set_scale(scale);
         gpu.renderer.set_stretch(v.aspect == Aspect::Stretch);
+        gpu.renderer.set_aspect(if v.aspect == Aspect::Wide { render::Aspect::Wide } else { render::Aspect::Native });
         gpu.renderer.set_filter(v.filter.into());
         gpu.renderer.set_text_replacement(self.settings.text.replace);
         let mode = choose_present_mode(v.vsync, &gpu.present_modes);
@@ -591,6 +592,10 @@ impl App {
         };
         let view = tex.texture.create_view(&Default::default());
         let mut enc = gpu.device.create_command_encoder(&Default::default());
+        // With move lists over the wide picture's sides, the fight HUD stays
+        // in the middle; without them it goes out to the corners.
+        let lists_on = self.settings.game.move_lists && self.fighters.iter().any(Option::is_some);
+        gpu.renderer.set_hud(if lists_on { render::Hud::Centre } else { render::Hud::Edges });
         match (out, &self.last) {
             (Some(o), _) => gpu.renderer.draw_frame(&o.draws, &o.vi, &o.fb, &mut enc, &view, gpu.config.format, (w, h)),
             (None, Some((vi, fb))) => gpu.renderer.draw_frame(&[], vi, fb, &mut enc, &view, gpu.config.format, (w, h)),
@@ -610,7 +615,10 @@ impl App {
         }
         let mut action = None;
         let bars = if self.settings.game.move_lists && self.fighters.iter().any(Option::is_some) {
-            crate::moves::bars((w, h), self.settings.video.aspect == Aspect::Stretch)
+            match self.settings.video.aspect {
+                Aspect::Wide => crate::moves::wide_panels((w, h)),
+                a => crate::moves::bars((w, h), a == Aspect::Stretch),
+            }
         } else {
             None
         };
@@ -624,6 +632,7 @@ impl App {
             let settings = &self.settings;
             let menu = &mut self.menu;
             let (fighters, bar_pads, cache) = (self.fighters, self.bar_pads, &mut self.bar_cache);
+            let wide = self.settings.video.aspect == Aspect::Wide;
             // Who plays each side: online, the players' names (and which is
             // this one); offline, the controller ports.
             let whos: [String; 2] = match self.lobby.session() {
@@ -648,6 +657,11 @@ impl App {
                     for p in 0..2 {
                         let (Some(f), (x, y, bw, bh)) = (fighters[p].and_then(crate::moves::fighter), rects[p]) else { continue };
                         let rect = egui::Rect::from_min_size(egui::pos2(x as f32 / ppp, y as f32 / ppp), egui::vec2(bw as f32 / ppp, bh as f32 / ppp));
+                        if wide {
+                            // Over the picture's extra sides (scenery only: the
+                            // game keeps both fighters inside its 4:3 view).
+                            crate::moves::backing(ctx, rect);
+                        }
                         let buttons = crate::moves::Buttons::for_player(&settings.controls, p, bar_pads[p]);
                         crate::moves::paint(ctx, rect, f, &buttons, &whos[p], &mut cache[p]);
                     }

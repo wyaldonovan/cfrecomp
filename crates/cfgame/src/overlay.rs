@@ -461,6 +461,7 @@ impl Menu {
             ui.horizontal(|ui| {
                 ui.selectable_value(&mut v.aspect, Aspect::Bars, "4:3");
                 ui.selectable_value(&mut v.aspect, Aspect::Stretch, "Stretch");
+                ui.selectable_value(&mut v.aspect, Aspect::Wide, "16:9");
             });
             ui.end_row();
             ui.label("Filtering");

@@ -436,6 +436,26 @@ pub fn bars(window: (u32, u32), stretch: bool) -> Option<[(u32, u32, u32, u32); 
     Some([(0, 0, x, h), (x + vw, 0, w - x - vw, h)])
 }
 
+/// The move list panels over a 16:9 picture: the extra columns on each side
+/// that `render::Aspect::Wide` adds to the game's 4:3 view (an eighth of the
+/// picture each, as wide as the 4:3 bars at the same height), widened by any
+/// black bars beyond the picture; `None` when too narrow to write in.
+pub fn wide_panels(window: (u32, u32)) -> Option<[(u32, u32, u32, u32); 2]> {
+    let (vx, vy, vw, vh) = render::viewport_for(window, false, render::Aspect::Wide)?;
+    let band = vw / 8;
+    if vx + band < MIN_BAR {
+        return None;
+    }
+    let (w, _) = window;
+    Some([(0, vy, vx + band, vh), (vx + vw - band, vy, w - (vx + vw - band), vh)])
+}
+
+/// Darkens a panel so a move list reads over the picture.
+pub fn backing(ctx: &egui::Context, rect: egui::Rect) {
+    let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Background, egui::Id::new("move lists")));
+    painter.rect_filled(rect, 0.0, egui::Color32::from_black_alpha(170));
+}
+
 /// The last layout of one bar, kept until its fighter, size or buttons change.
 #[derive(Default)]
 pub struct BarCache {

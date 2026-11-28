@@ -152,6 +152,11 @@ fn the_bars_are_beside_the_picture() {
     assert_eq!(bars((1024, 1080), false), None, "taller than 4:3: bars above and below, not beside");
     assert_eq!(bars((1500, 1080), false), None, "30 pixel slivers");
     assert_eq!(bars((1920, 1080), true), None, "stretched: no bars");
+    // 16:9: panels over the picture's extra sides, as wide as the 4:3 bars.
+    assert_eq!(wide_panels((1920, 1080)), Some([(0, 0, 240, 1080), (1680, 0, 240, 1080)]));
+    assert_eq!(wide_panels((2560, 1080)), Some([(0, 0, 560, 1080), (2000, 0, 560, 1080)]), "ultrawide: the bars too");
+    assert_eq!(wide_panels((960, 540)), Some([(0, 0, 120, 540), (840, 0, 120, 540)]));
+    assert_eq!(wide_panels((480, 270)), None, "60 pixel slivers");
 }
 
 /// Who plays a side heads its list, above the fighter's name.

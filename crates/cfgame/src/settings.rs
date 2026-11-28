@@ -38,6 +38,9 @@ pub enum Aspect {
     /// 4:3 with black bars.
     Bars,
     Stretch,
+    /// 16:9: the game drawn wider, seeing more of each arena (see
+    /// `render::Aspect::Wide`). Rendering only, so online play is unchanged.
+    Wide,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
