@@ -7,9 +7,15 @@ use crate::controls::{Control, Controls, Input};
 use serde::Deserialize;
 use std::sync::OnceLock;
 
-/// Where the game keeps each player's fighter number: 255 outside a
-/// fight, the fighter's number from the moment its stage loads.
-pub const FIGHTER_ADDR: [usize; 2] = [0x0D6543, 0x0D654F];
+/// Where the game keeps each player's fighter number in a fight, in arcade
+/// and VS mode alike (an earlier copy at 0x0D6543 is right in arcade only:
+/// in VS it stays 0, Frosty, whoever was picked).
+pub const FIGHTER_ADDR: [usize; 2] = [0x0DCA8B, 0x0DCA93];
+
+/// The record holding the fighter numbers starts with a code address the
+/// game writes once the fighters are loaded; zero before (the numbers read
+/// 0, Frosty, then).
+pub const FIGHTERS_READY: usize = 0x0DCA80;
 
 /// The game keeps the code address of the scene it is running here: the
 /// combat scene's from the arena's introduction to the win screen, another
@@ -26,8 +32,8 @@ pub fn in_combat(rdram: &[u8]) -> bool {
 /// The fighter numbers in a fight now, or `None` for a player with none
 /// (and for both outside the combat scene).
 pub fn fighters_now(rdram: &[u8]) -> [Option<u8>; 2] {
-    let combat = in_combat(rdram);
-    FIGHTER_ADDR.map(|a| rdram.get(a).copied().filter(|id| combat && fighter(*id).is_some()))
+    let ready = in_combat(rdram) && rdram.get(FIGHTERS_READY..FIGHTERS_READY + 4).is_some_and(|w| w.iter().any(|&x| x != 0));
+    FIGHTER_ADDR.map(|a| rdram.get(a).copied().filter(|id| ready && fighter(*id).is_some()))
 }
 
 #[derive(Debug, Clone, PartialEq)]

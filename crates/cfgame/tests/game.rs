@@ -101,3 +101,35 @@ fn the_fighters_in_a_fight_are_read_from_ram() {
     assert_eq!(boogerman[0], Some(3), "Boogerman");
     assert!(cfgame::moves::fighter(3).is_some_and(|f| f.name == "Boogerman"));
 }
+
+/// In VS mode (the mode online play uses) the side bars name the fighters
+/// picked: Bonker (2) for player 1, T-Hoppy (15) for player 2; nothing
+/// while the stage is still loading them.
+#[test]
+#[ignore]
+fn vs_mode_fighters_are_read_from_ram() {
+    use cfgame::online::{step, NetPad};
+    let path = std::env::var("CF_ROM").expect("set CF_ROM to your Clay Fighter ROM");
+    let mut m = n64rt::Machine::boot(n64rom::Rom::open(path.as_ref()).unwrap()).unwrap();
+    let mut jit = cfjit::Jit::chained();
+    jit.precompile(&mut m.bus, m.entry);
+    let presses: &[(u64, usize, u16)] =
+        &[(1000, 0, 0x1000), (1150, 0, 0x0400), (1200, 0, 0x1000), (1400, 0, 0x0100), (1440, 0, 0x0100), (1480, 0, 0x1000), (1520, 1, 0x0400), (1560, 1, 0x1000)];
+    let mut seen_loading = false;
+    for f in 0..2600u64 {
+        let mut p = [NetPad::default(); 2];
+        for &(at, who, b) in presses {
+            if (at..at + 4).contains(&f) {
+                p[who].buttons |= b;
+            }
+        }
+        step(&mut m, &mut jit, p);
+        let now = cfgame::moves::fighters_now(&m.bus.rdram);
+        if cfgame::moves::in_combat(&m.bus.rdram) && f < 1950 {
+            assert!(now == [None, None] || now == [Some(2), Some(15)], "frame {f}: {now:?} while loading");
+            seen_loading |= now == [None, None];
+        }
+    }
+    assert!(seen_loading, "the load was seen with no fighters shown");
+    assert_eq!(cfgame::moves::fighters_now(&m.bus.rdram), [Some(2), Some(15)]);
+}
