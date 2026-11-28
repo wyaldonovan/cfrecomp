@@ -40,8 +40,18 @@ Keyboard (player 1):
     Z / L / R         Space / Q / E
     Menu              Esc
 
-An Xbox-style controller works too (plug it in before or after starting).
-Change any of this under Esc > Controls.
+Controllers: Xbox, PlayStation (DualShock 4, DualSense), Switch Pro,
+8BitDo, N64-style USB pads and adapters (8BitDo 64, NSO N64, Mayflash,
+Raphnet, Hyperkin...) and hundreds of others are recognised; plug in before
+or after starting. A pad the game does not recognise still works: under
+Esc > Controls, click a control and press the button you want for it.
+With a controller, Back / View (or the guide button) opens the menu, the
+d-pad moves, A chooses and B goes back. Change any of this under
+Esc > Controls.
+
+If a controller is not seen at all, run cfgame.exe from a command prompt:
+the line "cfgame: gamepads: ..." lists every controller it found. Send
+that line to whoever gave you this game.
 
 All the secret fighters are available from the start: at character
 select, move to a "?" box and press R to cycle through them.

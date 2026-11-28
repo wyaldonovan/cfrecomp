@@ -89,6 +89,11 @@ def third_party(meta):
         ("Almendra (sharp game text)", "crates/render/fonts/OFL-Almendra.txt"),
         ("Noto Sans Math (move list arrows)", "crates/cfgame/fonts/OFL-NotoSansMath.txt"),
     ]
+    out.append("=" * 78)
+    out.append("SDL_GameControllerDB (controller layouts)   licence: zlib")
+    out.append("=" * 78)
+    out.append(open(os.path.join(ROOT, "crates/cfgame/controllers/LICENSE-SDL_GameControllerDB.txt"), encoding="utf-8").read().rstrip())
+    out.append("")
     for name, path in fonts:
         out.append("=" * 78)
         out.append(f"Font: {name}   licence: SIL Open Font License 1.1")

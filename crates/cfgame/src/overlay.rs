@@ -69,13 +69,16 @@ pub struct Menu {
     reply_text: String,
     /// The name being typed for the Players list.
     name_text: String,
+    /// Put the keyboard / controller focus on the page's first item on the
+    /// next frame (the menu just opened or changed page).
+    focus_first: bool,
     /// What each player's controller sends the game now, and from what.
     live: [String; 2],
 }
 
 impl Menu {
     pub fn new(load_notices: Vec<String>) -> Menu {
-        Menu { open: false, page: Page::Main, waiting_for: None, notice: None, load_notices, player: 0, gamepads: Vec::new(), live: Default::default(), online: crate::lobby::View::Off, join_text: String::new(), reply_text: String::new(), name_text: String::new() }
+        Menu { open: false, page: Page::Main, waiting_for: None, notice: None, load_notices, player: 0, gamepads: Vec::new(), live: Default::default(), online: crate::lobby::View::Off, join_text: String::new(), reply_text: String::new(), name_text: String::new(), focus_first: false }
     }
 
     pub fn page(&self) -> Page {
@@ -106,6 +109,17 @@ impl Menu {
         self.online = v;
     }
 
+    /// One page back (B on a controller); false on the main page.
+    pub fn back(&mut self) -> bool {
+        if self.page == Page::Main {
+            return false;
+        }
+        self.page = Page::Main;
+        self.waiting_for = None;
+        self.focus_first = true;
+        true
+    }
+
     /// Opens the menu on the Online page (a session just ended).
     pub fn show_online(&mut self) {
         self.open = true;
@@ -120,6 +134,7 @@ impl Menu {
 
     /// Opens on the main page, or closes, forgetting any wait.
     pub fn toggle(&mut self) {
+        self.focus_first = true;
         self.open = !self.open;
         self.page = Page::Main;
         self.waiting_for = None;
@@ -146,12 +161,13 @@ impl Menu {
         }
         let mut s = settings.clone();
         let mut action = None;
-        egui::Area::new(egui::Id::new("dim")).order(egui::Order::Background).fixed_pos(egui::Pos2::ZERO).show(ctx, |ui| {
+        egui::Area::new(egui::Id::new("dim")).order(egui::Order::Background).interactable(false).fixed_pos(egui::Pos2::ZERO).show(ctx, |ui| {
             ui.painter().rect_filled(ctx.screen_rect(), 0.0, egui::Color32::from_black_alpha(150));
         });
         egui::Window::new("Clay Fighter: Sculptor's Cut")
             .collapsible(false)
             .resizable(false)
+            .movable(false)
             .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
             .show(ctx, |ui| {
                 ui.set_min_width(360.0);
@@ -181,7 +197,12 @@ impl Menu {
                 }
                 if self.page != Page::Main {
                     ui.separator();
-                    if ui.button("Back").clicked() {
+                    let back = ui.button("Back");
+                    if self.focus_first {
+                        back.request_focus();
+                        self.focus_first = false;
+                    }
+                    if back.clicked() {
                         self.page = Page::Main;
                         self.waiting_for = None;
                     }
@@ -203,7 +224,12 @@ impl Menu {
     fn main(&mut self, ui: &mut egui::Ui) -> Option<MenuAction> {
         let mut action = None;
         ui.vertical_centered_justified(|ui| {
-            if ui.button("Resume").clicked() {
+            let resume = ui.button("Resume");
+            if self.focus_first {
+                resume.request_focus();
+                self.focus_first = false;
+            }
+            if resume.clicked() {
                 action = Some(MenuAction::Resume);
             }
             if matches!(self.online, crate::lobby::View::Playing { .. }) {
@@ -212,11 +238,13 @@ impl Menu {
             if ui.button("Online").clicked() {
                 self.page = Page::Online;
                 self.notice = None;
+                self.focus_first = true;
                 action = Some(MenuAction::EnterLobby);
             }
             for (label, page) in [("Video", Page::Video), ("Audio", Page::Audio), ("Controls", Page::Controls), ("Text", Page::Text), ("Game", Page::Game)] {
                 if ui.button(label).clicked() {
                     self.page = page;
+                    self.focus_first = true;
                     self.notice = None;
                 }
             }
@@ -504,6 +532,7 @@ impl Menu {
             }
         });
         ui.add(egui::Slider::new(&mut c.deadzone, 0..=90).text("Stick dead zone %"));
+        ui.small("With a controller: Back / View (or the guide button) opens this menu, the d-pad moves, A chooses, B goes back. A pad whose layout is unknown still works: bind its buttons here by number.");
         ui.label(&self.live[p]);
         egui::Grid::new("bindings").num_columns(2).spacing([16.0, 4.0]).show(ui, |ui| {
             for control in Control::ALL {
