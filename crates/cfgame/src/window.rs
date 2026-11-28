@@ -335,6 +335,7 @@ impl App {
             Some(MenuAction::LeaveLobby) => self.lobby.leave_lobby(),
             Some(MenuAction::SetName(name)) => match self.lobby.set_name(&name) {
                 Ok(()) => {
+                    self.lobby.set_player_name(&name);
                     let mut s = self.settings.clone();
                     s.players.name = name;
                     self.apply(s);
@@ -623,6 +624,15 @@ impl App {
             let settings = &self.settings;
             let menu = &mut self.menu;
             let (fighters, bar_pads, cache) = (self.fighters, self.bar_pads, &mut self.bar_cache);
+            // Who plays each side: online, the players' names (and which is
+            // this one); offline, the controller ports.
+            let whos: [String; 2] = match self.lobby.session() {
+                Some(s) => {
+                    let (names, me) = (s.names(), s.role().player());
+                    [0, 1].map(|p| format!("P{} {}{}", p + 1, names[p], if p == me { " (you)" } else { "" }))
+                }
+                None => ["Player 1".into(), "Player 2".into()],
+            };
             let full = self.egui_ctx.run(raw, |ctx| {
                 if let Some(text) = &notice {
                     // A challenge waiting: shown over the game, never taking input.
@@ -639,7 +649,7 @@ impl App {
                         let (Some(f), (x, y, bw, bh)) = (fighters[p].and_then(crate::moves::fighter), rects[p]) else { continue };
                         let rect = egui::Rect::from_min_size(egui::pos2(x as f32 / ppp, y as f32 / ppp), egui::vec2(bw as f32 / ppp, bh as f32 / ppp));
                         let buttons = crate::moves::Buttons::for_player(&settings.controls, p, bar_pads[p]);
-                        crate::moves::paint(ctx, rect, f, &buttons, &mut cache[p]);
+                        crate::moves::paint(ctx, rect, f, &buttons, &whos[p], &mut cache[p]);
                     }
                 }
                 match &ui {
@@ -816,7 +826,7 @@ impl ApplicationHandler for App {
 pub fn run(opts: Options) -> Result<(), String> {
     let el = EventLoop::new().map_err(|e| e.to_string())?;
     let lobby = crate::lobby::Lobby::new(
-        netplay::Hello { protocol: netplay::PROTOCOL, build: env!("CFGAME_BUILD").into(), rom: [0; 32], key: 0, name: String::new() },
+        netplay::Hello { protocol: netplay::PROTOCOL, build: env!("CFGAME_BUILD").into(), rom: [0; 32], key: 0, name: opts.settings.players.name.clone() },
         (!opts.settings.online.auto_delay).then_some(opts.settings.online.input_delay as usize),
         opts.settings_path.parent().map(|p| p.to_path_buf()).unwrap_or_default(),
     );

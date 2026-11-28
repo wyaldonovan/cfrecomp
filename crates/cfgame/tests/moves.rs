@@ -153,3 +153,13 @@ fn the_bars_are_beside_the_picture() {
     assert_eq!(bars((1500, 1080), false), None, "30 pixel slivers");
     assert_eq!(bars((1920, 1080), true), None, "stretched: no bars");
 }
+
+/// Who plays a side heads its list, above the fighter's name.
+#[test]
+fn who_heads_the_list() {
+    let b = Buttons::n64();
+    let (_, lines) = fit_who(fighter(0).unwrap(), &b, "P1 Alice (you)", 300.0, 1080.0, measure).expect("fits");
+    assert_eq!(lines[0].kind, LineKind::Who);
+    assert_eq!(lines[0].text, "P1 Alice (you)");
+    assert_eq!(lines[1].kind, LineKind::Title);
+}

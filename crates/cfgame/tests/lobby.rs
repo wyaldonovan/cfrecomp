@@ -196,3 +196,21 @@ fn the_host_takes_the_joiners_reply_code() {
     assert!(j.add_reply(&reply).is_err(), "only the host takes reply codes");
     assert_eq!(until_both_start(&mut h, &mut j), (Role::Host, Role::Join));
 }
+
+/// The session knows both players' names, in player order (host first),
+/// for the move list headings; a player with no name is "Player N".
+#[test]
+fn names_reach_the_session() {
+    let named = |name: &str| netplay::Hello { protocol: netplay::PROTOCOL, build: "test".into(), rom: [1; 32], key: 0, name: name.into() };
+    let (mut h, mut j) = (Lobby::new(named("Alice"), Some(2), dir()), Lobby::new(named("Bob"), Some(2), dir()));
+    let code = host_on_loopback(&mut h);
+    join_on_loopback(&mut j, &code).unwrap();
+    until_both_start(&mut h, &mut j);
+    assert_eq!(h.session().unwrap().names(), ["Alice".to_string(), "Bob".to_string()]);
+    assert_eq!(j.session().unwrap().names(), ["Alice".to_string(), "Bob".to_string()]);
+    let (mut h, mut j) = (Lobby::new(named(""), Some(2), dir()), Lobby::new(named("Bob"), Some(2), dir()));
+    let code = host_on_loopback(&mut h);
+    join_on_loopback(&mut j, &code).unwrap();
+    until_both_start(&mut h, &mut j);
+    assert_eq!(j.session().unwrap().names(), ["Player 1".to_string(), "Bob".to_string()]);
+}

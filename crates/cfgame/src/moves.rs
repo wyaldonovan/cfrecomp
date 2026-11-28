@@ -262,6 +262,8 @@ pub fn render(input: &str, b: &Buttons) -> Result<String, String> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LineKind {
+    /// Who plays this side (above the fighter's name).
+    Who,
     Title,
     Key,
     Heading,
@@ -280,6 +282,7 @@ impl Line {
     pub fn size(&self, base: f32) -> f32 {
         match self.kind {
             LineKind::Title => base * 1.3,
+            LineKind::Who => base * 1.05,
             LineKind::Heading => base * 1.05,
             _ => base,
         }
@@ -298,15 +301,20 @@ impl Line {
 
 /// The sections as blocks of (kind, pieces): a line is its pieces joined
 /// by spaces, and wraps between pieces when too wide.
-fn blocks(f: &Fighter, b: &Buttons) -> Vec<Vec<(LineKind, Vec<String>)>> {
+fn blocks(f: &Fighter, b: &Buttons, who: &str) -> Vec<Vec<(LineKind, Vec<String>)>> {
     let words = |s: &str| s.split(' ').map(String::from).collect::<Vec<_>>();
     let [punch, kick] = b.key_lines();
-    let mut out = vec![vec![
+    let mut header = Vec::new();
+    if !who.is_empty() {
+        header.push((LineKind::Who, words(who)));
+    }
+    let mut out = vec![header];
+    out[0].extend([
         (LineKind::Title, words(&f.name)),
         (LineKind::Key, words(&punch)),
         (LineKind::Key, words(&kick)),
         (LineKind::Key, words("→ toward the opponent")),
-    ]];
+    ]);
     for (heading, moves) in f.sections() {
         if moves.is_empty() {
             continue;
@@ -364,8 +372,13 @@ fn wrap(kind: LineKind, pieces: &[String], w: f32, base: f32, measure: &impl Fn(
 /// even the smallest size cannot hold every section, whole sections are
 /// left out from the end. `None` when not even the name and buttons fit.
 pub fn fit(f: &Fighter, b: &Buttons, w: f32, h: f32, measure: impl Fn(&str, f32) -> f32) -> Option<(f32, Vec<Line>)> {
+    fit_who(f, b, "", w, h, measure)
+}
+
+/// `fit`, headed by `who` plays this side (nothing when empty).
+pub fn fit_who(f: &Fighter, b: &Buttons, who: &str, w: f32, h: f32, measure: impl Fn(&str, f32) -> f32) -> Option<(f32, Vec<Line>)> {
     const SIZES: std::ops::RangeInclusive<u32> = 9..=20;
-    let blocks = blocks(f, b);
+    let blocks = blocks(f, b, who);
     for n in (1..=blocks.len()).rev() {
         'size: for base in SIZES.rev().map(|s| s as f32) {
             let mut lines = Vec::new();
@@ -426,21 +439,21 @@ pub fn bars(window: (u32, u32), stretch: bool) -> Option<[(u32, u32, u32, u32); 
 /// The last layout of one bar, kept until its fighter, size or buttons change.
 #[derive(Default)]
 pub struct BarCache {
-    key: Option<(u8, u32, u32, String)>,
+    key: Option<(u8, u32, u32, String, String)>,
     laid: Option<(f32, Vec<Line>)>,
 }
 
 /// Paints fighter `f`'s list in `rect` (egui points), behind any menu.
-pub fn paint(ctx: &egui::Context, rect: egui::Rect, f: &Fighter, b: &Buttons, cache: &mut BarCache) {
+pub fn paint(ctx: &egui::Context, rect: egui::Rect, f: &Fighter, b: &Buttons, who: &str, cache: &mut BarCache) {
     use egui::{Align2, Color32};
     let pad = (rect.width() * 0.07).clamp(4.0, 24.0);
     let inner = rect.shrink(pad);
-    let key = (f.id, inner.width() as u32, inner.height() as u32, b.key_line());
+    let key = (f.id, inner.width() as u32, inner.height() as u32, b.key_line(), who.to_string());
     if cache.key.as_ref() != Some(&key) {
         let measure = |t: &str, size: f32| {
             ctx.fonts(|fonts| fonts.layout_no_wrap(t.to_string(), bar_font(size), Color32::WHITE).size().x)
         };
-        cache.laid = fit(f, b, inner.width(), inner.height(), measure);
+        cache.laid = fit_who(f, b, who, inner.width(), inner.height(), measure);
         cache.key = Some(key);
     }
     let Some((base, lines)) = &cache.laid else { return };
@@ -451,6 +464,7 @@ pub fn paint(ctx: &egui::Context, rect: egui::Rect, f: &Fighter, b: &Buttons, ca
         y += l.height(*base) - size * 1.2;
         let color = match l.kind {
             LineKind::Title => Color32::from_rgb(255, 205, 80),
+            LineKind::Who => Color32::WHITE,
             LineKind::Key => Color32::from_gray(150),
             LineKind::Heading => Color32::from_rgb(255, 140, 60),
             LineKind::Name => Color32::from_gray(235),

@@ -431,6 +431,11 @@ impl Lobby {
         }
     }
 
+    /// This player's name, sent to the other player when connecting.
+    pub fn set_player_name(&mut self, name: &str) {
+        self.hello.name = name.to_string();
+    }
+
     /// The ROM this game runs (checked against the other player's).
     pub fn set_rom(&mut self, rom: [u8; 32]) {
         self.hello.rom = rom;
@@ -608,8 +613,12 @@ impl Lobby {
         let Some(link) = conn.into_link() else {
             return (State::Failed("The connection was lost while starting.".into()), None);
         };
+        let theirs = link.peer_name();
         match Session::from_link(link, role, delay, self.report_dir.clone()) {
-            Ok(s) => (State::Playing { session: Box::new(s), code }, Some(role)),
+            Ok(mut s) => {
+                s.set_names(&self.hello.name, theirs);
+                (State::Playing { session: Box::new(s), code }, Some(role))
+            }
             Err(e) => (State::Failed(format!("Could not start the match: {e}")), None),
         }
     }

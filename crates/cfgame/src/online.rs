@@ -259,6 +259,8 @@ pub struct Session {
     report_dir: std::path::PathBuf,
     ping: Option<u32>,
     ring: Ring,
+    /// Both players' names, player 1 first.
+    names: [String; 2],
     started: std::time::Instant,
     sync_timeout: std::time::Duration,
     /// When set, the checksum after every frame run, by frame (for tests).
@@ -304,6 +306,7 @@ impl Session {
             resimulated: 0,
             newest: 0,
             ring: Ring::default(),
+            names: ["Player 1".into(), "Player 2".into()],
             started: std::time::Instant::now(),
             sync_timeout: SYNC_TIMEOUT,
             trace: None,
@@ -322,6 +325,23 @@ impl Session {
 
     pub fn role(&self) -> Role {
         self.role
+    }
+
+    /// Both players' names, player 1 (the host) first.
+    pub fn names(&self) -> [String; 2] {
+        self.names.clone()
+    }
+
+    /// This player's name and the other's (from the handshake); an empty
+    /// or missing one is "Player N".
+    pub fn set_names(&mut self, mine: &str, theirs: Option<String>) {
+        let me = self.role.player();
+        let pick = |n: Option<&str>, p: usize| match n.map(str::trim) {
+            Some(n) if !n.is_empty() => n.to_string(),
+            _ => format!("Player {}", p + 1),
+        };
+        self.names[me] = pick(Some(mine), me);
+        self.names[1 - me] = pick(theirs.as_deref(), 1 - me);
     }
 
     /// The round trip to the other player, in milliseconds.
