@@ -73,6 +73,11 @@ pub struct RenderState {
     pub scissor: [u32; 4],
     /// The depth buffer: a fill into this address clears depth.
     pub z_image: u32,
+    /// Triangles drawn through a perspective projection: world geometry,
+    /// which a wider picture can show more of. False for orthographic
+    /// triangles and rectangles (screen-space 2D). Display only: nothing in
+    /// the game reads it.
+    pub persp: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]

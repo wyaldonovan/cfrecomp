@@ -44,6 +44,7 @@ fn glyph_state(key: u64) -> RenderState {
         tex: Some(glyph_texture(key)),
         scissor: [0, 0, 320, 240],
         z_image: 0,
+        persp: false,
     }
 }
 

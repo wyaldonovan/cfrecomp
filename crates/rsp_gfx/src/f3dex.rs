@@ -448,7 +448,8 @@ impl Rsp {
             }
         }
         let tile = self.tex_on.then_some(self.tex_tile);
-        let state = self.render_state(st, tile);
+        let mut state = self.render_state(st, tile);
+        state.persp = self.proj[2][3].abs() > 1e-6 && v_screen_free(&tri);
         let mut verts = Vec::with_capacity((pv.len() - 2) * 3);
         for i in 1..pv.len() - 1 {
             verts.extend([pv[0], pv[i], pv[i + 1]]);
@@ -490,8 +491,14 @@ impl Rsp {
             tex,
             scissor: r.scissor,
             z_image: r.z_image,
+            persp: false,
         }
     }
+}
+
+/// No corner was placed on screen by G_MODIFYVTX.
+fn v_screen_free(tri: &[ClipVert; 3]) -> bool {
+    tri.iter().all(|v| v.screen.is_none())
 }
 
 /// Adds a draw command, unless the task has made [`MAX_CMDS`] already.

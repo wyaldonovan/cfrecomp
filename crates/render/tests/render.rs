@@ -21,6 +21,7 @@ fn state(other_h: u32, combine: u64) -> RenderState {
         tex: None,
         scissor: [0, 0, 320, 240],
         z_image: 0,
+        persp: false,
     }
 }
 

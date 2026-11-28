@@ -47,6 +47,13 @@ struct Args {
     dump_glyphs: Option<String>,
     sharp_text: bool,
     unlock_all: bool,
+    /// `--draw-dump`: print every draw command's kind, projection and
+    /// screen bounds at each checkpoint (for the widescreen study).
+    draw_dump: bool,
+    /// `--wide`: render screenshots 16:9 (see `render::Aspect`).
+    wide: bool,
+    /// `--hud-edges`: with `--wide`, push corner HUD pieces to the edges.
+    hud_edges: bool,
     /// `--host` / `--join <code>`: play the script online against another
     /// instance (each side plays its own player's part of the script).
     host: bool,
@@ -80,6 +87,9 @@ fn parse_args() -> Result<Args, String> {
         dump_glyphs: None,
         sharp_text: false,
         unlock_all: false,
+        draw_dump: false,
+        wide: false,
+        hud_edges: false,
         host: false,
         join: None,
         loopback: false,
@@ -106,6 +116,9 @@ fn parse_args() -> Result<Args, String> {
             "--dump-glyphs" => a.dump_glyphs = Some(val()?),
             "--sharp-text" => a.sharp_text = true,
             "--unlock-all" => a.unlock_all = true,
+            "--draw-dump" => a.draw_dump = true,
+            "--wide" => a.wide = true,
+            "--hud-edges" => a.hud_edges = true,
             "--host" => a.host = true,
             "--join" => a.join = Some(val()?),
             "--loopback" => a.loopback = true,
@@ -242,9 +255,11 @@ fn main() -> ExitCode {
         }
     }
     let mut gpu = if args.shot.is_some() || args.shots.is_some() {
-        match render::Headless::new(args.scale.unwrap_or(2)) {
+        let aspect = if args.wide { render::Aspect::Wide } else { render::Aspect::Native };
+        match render::Headless::with_aspect(args.scale.unwrap_or(2), aspect) {
             Ok(mut h) => {
                 h.renderer.set_text_replacement(args.sharp_text);
+                h.renderer.set_hud(if args.hud_edges { render::Hud::Edges } else { render::Hud::Centre });
                 Some(h)
             }
             Err(e) => {
@@ -288,6 +303,11 @@ fn main() -> ExitCode {
                     rsp_gfx::DrawCmd::FillRect { .. } => fills += 1,
                     rsp_gfx::DrawCmd::SetColorImage { .. } => cimgs += 1,
                 }
+            }
+        }
+        if let (true, Some(s)) = (args.draw_dump, &args.script) {
+            for (_, name) in s.checkpoints().iter().filter(|c| c.0 == f + 1) {
+                draw_dump(&out.draws, name);
             }
         }
         if let (Some(_), Some(s)) = (&args.dump_glyphs, &args.script) {
@@ -373,6 +393,46 @@ fn main() -> ExitCode {
     }
     println!("pc             {:08X}", m.cpu.pc() as u32);
     ExitCode::SUCCESS
+}
+
+/// One line per draw command: what it is, whether it is perspective
+/// geometry, its screen bounds and scissor. Consecutive commands of the same
+/// kind are merged into one line with a count.
+fn draw_dump(lists: &[rsp_gfx::DrawList], checkpoint: &str) {
+    use rsp_gfx::DrawCmd;
+    println!("== {checkpoint}");
+    for (li, l) in lists.iter().enumerate() {
+        println!("list {li} color_image {:08X} width {}", l.color_image, l.width);
+        for c in &l.cmds {
+            let (kind, b, st) = match c {
+                DrawCmd::Tris { verts, state } => {
+                    let mut b = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
+                    for v in verts {
+                        b = [b[0].min(v.x), b[1].min(v.y), b[2].max(v.x), b[3].max(v.y)];
+                    }
+                    (format!("tris{}{}", verts.len() / 3, if state.persp { " P" } else { " O" }), b, state)
+                }
+                DrawCmd::TexRect { x0, y0, x1, y1, state, .. } => ("texrect".to_string(), [*x0, *y0, *x1, *y1], state),
+                DrawCmd::FillRect { x0, y0, x1, y1, state, .. } => {
+                    ("fill".to_string(), [*x0 as f32, *y0 as f32, *x1 as f32, *y1 as f32], state)
+                }
+                DrawCmd::SetColorImage { addr, width, .. } => {
+                    println!("  cimg {addr:08X} w{width}");
+                    continue;
+                }
+            };
+            println!(
+                "  {kind:10} x {:7.1}..{:7.1} y {:6.1}..{:6.1} tex {} sc {:?} cyc {}",
+                b[0],
+                b[2],
+                b[1],
+                b[3],
+                st.tex.as_ref().map(|t| format!("{}x{}", t.width, t.height)).unwrap_or("-".into()),
+                st.scissor,
+                (st.other_h >> 20) & 3
+            );
+        }
+    }
 }
 
 /// Textures drawn as screen-aligned rectangles, for authoring the glyph table.

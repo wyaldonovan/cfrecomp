@@ -24,6 +24,11 @@ const MAX_TEXTURES: usize = 1024;
 /// The size the VI shows: the game draws 320x240.
 pub const NATIVE: (u32, u32) = (320, 240);
 
+/// The HUD strip [`Hud::Edges`] moves: the top part of the picture, as a
+/// share of its height (the fight HUD ends at row 63 of 240, "YOU WIN!"
+/// reaches row 90).
+const HUD_STRIP: f32 = 0.3;
+
 /// Most internal resolution the renderer uses: 8x is 2560x1920.
 pub const MAX_SCALE: u32 = 8;
 
@@ -39,16 +44,65 @@ pub enum Filter {
     Smooth,
 }
 
+/// The shape of the picture the renderer makes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Aspect {
+    /// The game's own 4:3.
+    #[default]
+    Native,
+    /// 16:9: perspective geometry is drawn through a wider view (the same
+    /// height, more of each side: "Hor+"), screen-space 2D stays at its 4:3
+    /// place in the centre, full-width fills and tiled backdrops reach the
+    /// edges. Rendering only: the game runs exactly as it does in 4:3.
+    Wide,
+}
+
+/// Where corner HUD pieces go in a wide picture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Hud {
+    /// Where the game put them, in the 4:3 middle.
+    #[default]
+    Centre,
+    /// In frames with 3D in them, 2D wholly in the left (right) part of the
+    /// 4:3 picture moves to the left (right) edge.
+    Edges,
+}
+
+impl Aspect {
+    /// Width over height.
+    pub fn ratio(self) -> f32 {
+        match self {
+            Aspect::Native => 4.0 / 3.0,
+            Aspect::Wide => 16.0 / 9.0,
+        }
+    }
+
+    /// The picture size at `scale` times native height.
+    pub fn output(self, scale: u32) -> (u32, u32) {
+        let h = NATIVE.1 * scale.max(1);
+        ((h as f32 * self.ratio()).round() as u32, h)
+    }
+}
+
 /// Where the picture goes in a window: x, y, width, height. 4:3 and centred
 /// unless `stretch`; `None` when nothing fits (a minimised or sliver window).
 pub fn viewport(window: (u32, u32), stretch: bool) -> Option<(u32, u32, u32, u32)> {
+    viewport_for(window, stretch, Aspect::Native)
+}
+
+/// [`viewport`] for a picture of `aspect`.
+pub fn viewport_for(window: (u32, u32), stretch: bool, aspect: Aspect) -> Option<(u32, u32, u32, u32)> {
     let (w, h) = window;
+    let (n, d) = match aspect {
+        Aspect::Native => (4u64, 3u64),
+        Aspect::Wide => (16, 9),
+    };
     let (vw, vh) = if stretch {
         (w, h)
-    } else if w as u64 * 3 > h as u64 * 4 {
-        ((h as u64 * 4 / 3) as u32, h)
+    } else if w as u64 * d > h as u64 * n {
+        ((h as u64 * n / d) as u32, h)
     } else {
-        (w, (w as u64 * 3 / 4) as u32)
+        (w, (w as u64 * d / n) as u32)
     };
     if vw == 0 || vh == 0 {
         return None;
@@ -83,6 +137,10 @@ struct Target {
     height: u32,
     bpp: u32,
     size: u8,
+    /// Extra native columns on each side (0 unless wide), and the whole
+    /// width with them.
+    margin: f32,
+    full_w: f32,
     view: wgpu::TextureView,
     depth: wgpu::TextureView,
     fresh: bool,
@@ -101,8 +159,38 @@ struct PipeKey {
     z_write: bool,
 }
 
+/// How a command's x coordinates map into a (possibly wider) target.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Place {
+    /// Moved right by this many native columns.
+    Shift(f32),
+    /// Corners on the 4:3 picture's left and right edges move out to the
+    /// wide target's edges; everything else is centred. A whole-screen fill
+    /// or fade fills the target, and a mask with a hole (an iris wipe) keeps
+    /// its hole round while its outside reaches the edges.
+    Stretch,
+}
+
+impl Place {
+    fn x(self, t: &Target, x: f32) -> f32 {
+        match self {
+            Place::Shift(d) => x + d,
+            Place::Stretch => {
+                if x <= 0.5 {
+                    0.0
+                } else if x >= t.width as f32 - 0.5 {
+                    t.full_w
+                } else {
+                    x + t.margin
+                }
+            }
+        }
+    }
+}
+
 enum Op {
-    Draw { target: usize, pipe: PipeKey, param: u32, tex: Option<(u64, u8)>, first: u32, count: u32, scissor: [u32; 4] },
+    /// `scissor` in target columns and rows at native scale.
+    Draw { target: usize, pipe: PipeKey, param: u32, tex: Option<(u64, u8)>, first: u32, count: u32, scissor: [f32; 4] },
     ClearDepth,
 }
 
@@ -131,6 +219,10 @@ pub struct Renderer {
     frame_no: u64,
     filter: Filter,
     stretch: bool,
+    aspect: Aspect,
+    hud: Hud,
+    /// This frame drew perspective geometry (for [`Hud::Edges`]).
+    frame_has_3d: bool,
     text: text::TextRenderer,
     text_on: bool,
 }
@@ -264,6 +356,9 @@ impl Renderer {
             frame_no: 0,
             filter: Filter::Game,
             stretch: false,
+            aspect: Aspect::Native,
+            hud: Hud::Centre,
+            frame_has_3d: false,
             text: text::TextRenderer::new(text::default_table()),
             text_on: false,
         };
@@ -298,6 +393,23 @@ impl Renderer {
     /// Fills the whole output instead of a centred 4:3 picture.
     pub fn set_stretch(&mut self, stretch: bool) {
         self.stretch = stretch;
+    }
+
+    /// Changes the picture's shape; render targets are rebuilt.
+    pub fn set_aspect(&mut self, aspect: Aspect) {
+        if aspect != self.aspect {
+            self.aspect = aspect;
+            self.targets.clear();
+        }
+    }
+
+    pub fn aspect(&self) -> Aspect {
+        self.aspect
+    }
+
+    /// Where corner HUD goes in a wide picture.
+    pub fn set_hud(&mut self, hud: Hud) {
+        self.hud = hud;
     }
 
     /// Changes the internal resolution; render targets are rebuilt.
@@ -406,7 +518,15 @@ impl Renderer {
         }
         self.targets.retain(|t| t.addr != addr);
         let height = (width * 3 / 4).max(1);
-        let (pw, ph) = (width * self.scale, height * self.scale);
+        // Only the screen-sized images widen; anything smaller is drawn
+        // as the game drew it.
+        let full_w = if self.aspect == Aspect::Wide && width >= NATIVE.0 {
+            height as f32 * Aspect::Wide.ratio()
+        } else {
+            width as f32
+        };
+        let margin = (full_w - width as f32) / 2.0;
+        let (pw, ph) = ((full_w * self.scale as f32).round() as u32, height * self.scale);
         let usage = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING;
         let color = self.device.create_texture(&texture_desc("framebuffer", pw, ph, TARGET_FORMAT, usage));
         let depth = self.device.create_texture(&texture_desc("depth", pw, ph, DEPTH_FORMAT, usage));
@@ -416,6 +536,8 @@ impl Renderer {
             height,
             bpp: if size == 3 { 4 } else { 2 },
             size,
+            margin,
+            full_w,
             view: color.create_view(&Default::default()),
             depth: depth.create_view(&Default::default()),
             fresh: true,
@@ -494,8 +616,9 @@ impl Renderer {
         self.blit_pipelines.insert(format, p);
     }
 
+    /// `x` in target columns (after [`Place`]).
     fn vert(t: &Target, x: f32, y: f32, z: f32, w: f32, uv: [f32; 2], color: [f32; 4]) -> Vert {
-        let nx = x / t.width as f32 * 2.0 - 1.0;
+        let nx = x / t.full_w * 2.0 - 1.0;
         let ny = 1.0 - y / t.height as f32 * 2.0;
         Vert { pos: [nx * w, ny * w, z * w, w], uv, color }
     }
@@ -536,36 +659,48 @@ impl Renderer {
         out_size: (u32, u32),
     ) {
         self.frame_no += 1;
+        self.frame_has_3d = lists
+            .iter()
+            .flat_map(|l| &l.cmds)
+            .any(|c| matches!(c, DrawCmd::Tris { state, .. } if state.persp));
         let mut verts: Vec<Vert> = Vec::new();
         let mut params: Vec<Params> = Vec::new();
         let mut ops: Vec<Op> = Vec::new();
         let mut cur: Option<usize> = None;
-        for l in lists {
+        let anchors = if self.aspect == Aspect::Wide && self.hud == Hud::Edges && self.frame_has_3d {
+            hud_anchors(lists)
+        } else {
+            Vec::new()
+        };
+        for (li, l) in lists.iter().enumerate() {
             if cur.is_none() && l.color_image != 0 {
                 cur = Some(self.target_for(l.color_image, l.width.max(1), 2));
             }
-            for c in &l.cmds {
+            for (ci, c) in l.cmds.iter().enumerate() {
                 if let DrawCmd::SetColorImage { addr, width, size, .. } = c {
                     cur = Some(self.target_for(*addr, *width, *size));
                     continue;
                 }
                 let Some(ti) = cur else { continue };
+                let a: &[Anchor] = anchors.get(li).and_then(|l| l.get(ci)).map(Vec::as_slice).unwrap_or(&[]);
                 if self.text_on {
                     if let Some(letters) = self.text.replace(c, self.scale) {
                         for l in &letters {
-                            self.build(l, ti, &mut verts, &mut params, &mut ops);
+                            self.build(l, ti, &a[..a.len().min(1)], &mut verts, &mut params, &mut ops);
                         }
                         continue;
                     }
                 }
-                self.build(c, ti, &mut verts, &mut params, &mut ops);
+                self.build(c, ti, a, &mut verts, &mut params, &mut ops);
             }
         }
         self.encode(encoder, &verts, &params, &ops);
         self.present(vi, fb, encoder, out, out_format, out_size);
     }
 
-    fn build(&mut self, c: &DrawCmd, ti: usize, verts: &mut Vec<Vert>, params: &mut Vec<Params>, ops: &mut Vec<Op>) {
+    /// `anchors`: where [`Hud::Edges`] puts each triangle (or the rectangle)
+    /// of `c`; empty when it stays where [`Self::place`] puts it.
+    fn build(&mut self, c: &DrawCmd, ti: usize, anchors: &[Anchor], verts: &mut Vec<Vert>, params: &mut Vec<Params>, ops: &mut Vec<Op>) {
         let state: &RenderState = match c {
             DrawCmd::Tris { state, .. } | DrawCmd::TexRect { state, .. } | DrawCmd::FillRect { state, .. } => state,
             DrawCmd::SetColorImage { .. } => return,
@@ -588,15 +723,28 @@ impl Renderer {
         };
         let tex_key = tex.map(|t| self.texture(t, linear));
         let first = verts.len() as u32;
+        let base = self.place(c, ti);
         let t = &self.targets[ti];
+        let anchored = t.margin > 0.0 && !anchors.is_empty() && base != Place::Stretch;
+        let to_place = |a: Anchor| match a {
+            Anchor::Left => Place::Shift(0.0),
+            Anchor::Centre => Place::Shift(t.margin),
+            Anchor::Right => Place::Shift(2.0 * t.margin),
+        };
+        let place = if anchored { to_place(anchors[0]) } else { base };
         let prim_z = if m.z_prim { ((state.prim >> 16) & 0x7FFF) as f32 / 32767.0 } else { 0.0 };
         let mut solid = None;
         match c {
             DrawCmd::Tris { verts: vs, .. } => {
-                for v in vs {
-                    let rgba = v.rgba.map(|c| c as f32 / 255.0);
-                    let z = if m.z_prim { prim_z } else { v.z };
-                    verts.push(Self::vert(t, v.x, v.y, z, v.w.max(1e-5), Self::uv(tex, v.s, v.t), rgba));
+                // A batch of 2D triangles can hold both players' HUD:
+                // each triangle has its own anchor.
+                for (i, tri) in vs.chunks(3).enumerate() {
+                    let place = if anchored { anchors.get(i).map(|a| to_place(*a)).unwrap_or(place) } else { place };
+                    for v in tri {
+                        let rgba = v.rgba.map(|c| c as f32 / 255.0);
+                        let z = if m.z_prim { prim_z } else { v.z };
+                        verts.push(Self::vert(t, place.x(t, v.x), v.y, z, v.w.max(1e-5), Self::uv(tex, v.s, v.t), rgba));
+                    }
                 }
             }
             DrawCmd::TexRect { x0, y0, x1, y1, s, t: tt, dsdx, dtdy, flip, .. } => {
@@ -609,7 +757,15 @@ impl Renderer {
                     dsdx /= 4.0;
                 }
                 let (w, h) = (x1 - x0, y1 - y0);
-                let (s0, t0) = (*s, *tt);
+                let (mut s0, t0) = (*s, *tt);
+                let (mut x0, mut x1) = (place.x(t, *x0), place.x(t, x1));
+                // A tiled backdrop across the whole picture: draw more tiles.
+                if place == Place::Stretch {
+                    s0 -= t.margin * dsdx;
+                    x0 = 0.0;
+                    x1 = t.full_w;
+                }
+                let w = if place == Place::Stretch { x1 - x0 } else { w };
                 let uvs = if *flip {
                     [
                         Self::uv(tex, s0, t0),
@@ -625,7 +781,7 @@ impl Renderer {
                         Self::uv(tex, s0 + w * dsdx, t0 + h * dtdy),
                     ]
                 };
-                Self::quad(verts, t, (*x0, *y0, x1, y1), prim_z, uvs);
+                Self::quad(verts, t, (x0, *y0, x1, y1), prim_z, uvs);
             }
             DrawCmd::FillRect { x0, y0, x1, y1, color, .. } => {
                 let (mut x1, mut y1) = (*x1 as f32, *y1 as f32);
@@ -639,7 +795,8 @@ impl Renderer {
                 if m.cycle == CYCLE_FILL {
                     solid = Some(fill_color(*color, t.size));
                 }
-                Self::quad(verts, t, (*x0 as f32, *y0 as f32, x1, y1), prim_z, [[0.0; 2]; 4]);
+                let (x0, x1) = (place.x(t, *x0 as f32), place.x(t, x1));
+                Self::quad(verts, t, (x0, *y0 as f32, x1, y1), prim_z, [[0.0; 2]; 4]);
             }
             DrawCmd::SetColorImage { .. } => {}
         }
@@ -650,7 +807,63 @@ impl Renderer {
         let pipe = PipeKey { blend: m.blend, z_test: m.z_test, z_write: m.z_write };
         self.pipeline(pipe);
         params.push(combiner::params(state, &m, tex.is_some(), solid));
-        ops.push(Op::Draw { target: ti, pipe, param: params.len() as u32 - 1, tex: tex_key, first, count, scissor: state.scissor });
+        let t = &self.targets[ti];
+        let sc = state.scissor.map(|v| v as f32);
+        let world = matches!(c, DrawCmd::Tris { state, .. } if state.persp) || place == Place::Stretch;
+        let scissor = if t.margin > 0.0 && ((world && sc[0] <= 0.0 && sc[2] >= t.width as f32) || anchored) {
+            // The game's whole-screen scissor, for the world and the
+            // backdrops: the whole wide target. 2D stays cut at the 4:3
+            // edges, so things the game parks or slides in just off screen
+            // stay hidden.
+            [0.0, sc[1], t.full_w, sc[3]]
+        } else {
+            [place.x(t, sc[0]), sc[1], place.x(t, sc[2]), sc[3]]
+        };
+        ops.push(Op::Draw { target: ti, pipe, param: params.len() as u32 - 1, tex: tex_key, first, count, scissor });
+    }
+
+    /// How command `c` lands in target `ti`.
+    fn place(&self, c: &DrawCmd, ti: usize) -> Place {
+        let t = &self.targets[ti];
+        if t.margin <= 0.0 {
+            return Place::Shift(0.0);
+        }
+        let centre = Place::Shift(t.margin);
+        let w = t.width as f32;
+        let full = |x0: f32, x1: f32| x0 <= 0.5 && x1 >= w - 1.5;
+        match c {
+            // World geometry: the wider view shows what lies past the 4:3
+            // edges (the clipper keeps a guard band of several screens).
+            DrawCmd::Tris { state, .. } if state.persp => centre,
+            DrawCmd::Tris { verts, state } => {
+                let (lo, hi) = verts.iter().fold((f32::MAX, f32::MIN), |(lo, hi), v| (lo.min(v.x), hi.max(v.x)));
+                // A whole-screen backdrop: a flat or gradient fill, or a tiny
+                // texture blown up over it (a colour ramp), stretches to the
+                // edges; a picture keeps its shape in the middle.
+                let blown_up = state.tex.as_ref().is_none_or(|t| hi - lo >= 8.0 * t.width as f32);
+                if full(lo, hi) && blown_up {
+                    Place::Stretch
+                } else {
+                    centre
+                }
+            }
+            DrawCmd::FillRect { x0, x1, .. } => {
+                if full(*x0 as f32, *x1 as f32) {
+                    Place::Stretch
+                } else {
+                    centre
+                }
+            }
+            DrawCmd::TexRect { x0, x1, flip, state, .. } => {
+                let tiles = state.tex.as_ref().is_some_and(|x| !x.clamp_s);
+                if full(*x0, *x1) && tiles && !*flip {
+                    Place::Stretch
+                } else {
+                    centre
+                }
+            }
+            DrawCmd::SetColorImage { .. } => centre,
+        }
     }
 
     fn encode(&mut self, encoder: &mut wgpu::CommandEncoder, verts: &[Vert], params: &[Params], ops: &[Op]) {
@@ -698,7 +911,7 @@ impl Renderer {
             let depth_load = if t.fresh || t.clear_depth { wgpu::LoadOp::Clear(1.0) } else { wgpu::LoadOp::Load };
             t.fresh = false;
             t.clear_depth = false;
-            let (tw, th) = (t.width * scale, t.height * scale);
+            let (tw, th) = ((t.full_w * scale as f32).round() as u32, t.height * scale);
             let t = &self.targets[ti];
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("n64 draw"),
@@ -722,10 +935,11 @@ impl Renderer {
                     break;
                 }
                 i += 1;
-                let x0 = (scissor[0] * scale).min(tw);
-                let y0 = (scissor[1] * scale).min(th);
-                let x1 = (scissor[2] * scale).min(tw);
-                let y1 = (scissor[3] * scale).min(th);
+                let px = |v: f32| (v.max(0.0) * scale as f32).round() as u32;
+                let x0 = px(scissor[0]).min(tw);
+                let y0 = px(scissor[1]).min(th);
+                let x1 = px(scissor[2]).min(tw);
+                let y1 = px(scissor[3]).min(th);
                 if x1 <= x0 || y1 <= y0 {
                     continue;
                 }
@@ -751,14 +965,16 @@ impl Renderer {
         out_format: wgpu::TextureFormat,
         out_size: (u32, u32),
     ) {
-        let src: Option<(wgpu::TextureView, [f32; 4])> = if vi.format == 0 {
+        // The source, its rectangle, and whether it is wide.
+        let src: Option<(wgpu::TextureView, [f32; 4], bool)> = if vi.format == 0 {
             None
         } else if let Some(t) = self.targets.iter().find(|t| vi.origin >= t.addr && vi.origin < t.addr + t.width * t.height * t.bpp) {
             let row = ((vi.origin - t.addr) / (t.width * t.bpp)) as f32;
             let w = if vi.width == 0 { t.width } else { vi.width.min(t.width) };
-            Some((t.view.clone(), [0.0, row / t.height as f32, w as f32 / t.width as f32, 1.0]))
+            let right = if t.margin > 0.0 { 1.0 } else { w as f32 / t.width as f32 };
+            Some((t.view.clone(), [0.0, row / t.height as f32, right, 1.0], t.margin > 0.0))
         } else if !fb.is_empty() {
-            self.fb_view(vi, fb).map(|v| (v, [0.0, 0.0, 1.0, 1.0]))
+            self.fb_view(vi, fb).map(|v| (v, [0.0, 0.0, 1.0, 1.0], false))
         } else {
             None
         };
@@ -774,8 +990,14 @@ impl Renderer {
             occlusion_query_set: None,
         });
         drop(clear);
-        let Some((view, rect)) = src else { return };
-        let Some((vx, vy, vw, vh)) = viewport(out_size, self.stretch) else { return };
+        let Some((view, rect, wide)) = src else { return };
+        let Some((mut vx, vy, mut vw, vh)) = viewport_for(out_size, self.stretch, self.aspect) else { return };
+        if self.aspect == Aspect::Wide && !wide && !self.stretch {
+            // A 4:3 picture (from RDRAM) in the middle of the wide one.
+            let nw = vh * 4 / 3;
+            vx += vw.saturating_sub(nw) / 2;
+            vw = nw.min(vw);
+        }
         self.blit_pipeline(out_format);
         self.queue.write_buffer(&self.blit_buf, 0, bytemuck::cast_slice(&rect));
         let bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -846,6 +1068,124 @@ impl Renderer {
     }
 }
 
+/// Which side of a wide picture a 2D piece belongs to under [`Hud::Edges`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Anchor {
+    Left,
+    Centre,
+    Right,
+}
+
+/// Where [`Hud::Edges`] puts every 2D piece of a frame, by list and command:
+/// one anchor per triangle of a 2D triangle batch, one for a rectangle, none
+/// for anything else (3D, full-width fills and backdrops). Pieces that touch
+/// are grouped (a portrait and its frame, a bar and its fills), and a group
+/// moves as one: in a frame whose HUD strip along the top holds a piece and
+/// its mirror image (the fight HUD), to the left or right edge when it lies
+/// wholly in that strip and wholly to one side of the middle; else it stays
+/// (so "YOU WIN!", the arena's name and the story text stay whole).
+fn hud_anchors(lists: &[DrawList]) -> Vec<Vec<Vec<Anchor>>> {
+    let (w, h) = (NATIVE.0 as f32, NATIVE.1 as f32);
+    // Every piece: its box and where it came from (list, command, triangle).
+    let mut boxes: Vec<[f32; 4]> = Vec::new();
+    let mut from: Vec<(usize, usize, usize)> = Vec::new();
+    let mut out: Vec<Vec<Vec<Anchor>>> = Vec::with_capacity(lists.len());
+    for (li, l) in lists.iter().enumerate() {
+        let mut per = vec![Vec::new(); l.cmds.len()];
+        for (ci, c) in l.cmds.iter().enumerate() {
+            let full = |x0: f32, x1: f32| x0 <= 0.5 && x1 >= w - 1.5;
+            match c {
+                DrawCmd::Tris { verts, state } if !state.persp => {
+                    for (k, tri) in verts.chunks(3).enumerate() {
+                        let b = tri.iter().fold([f32::MAX, f32::MAX, f32::MIN, f32::MIN], |b, v| {
+                            [b[0].min(v.x), b[1].min(v.y), b[2].max(v.x), b[3].max(v.y)]
+                        });
+                        if full(b[0], b[2]) {
+                            continue;
+                        }
+                        boxes.push(b);
+                        from.push((li, ci, k));
+                    }
+                    per[ci] = vec![Anchor::Centre; verts.len() / 3];
+                }
+                DrawCmd::TexRect { x0, y0, x1, y1, .. } if !full(*x0, *x1) => {
+                    boxes.push([*x0, *y0, *x1, *y1]);
+                    from.push((li, ci, 0));
+                    per[ci] = vec![Anchor::Centre];
+                }
+                DrawCmd::FillRect { x0, y0, x1, y1, .. } if !full(*x0 as f32, *x1 as f32) => {
+                    boxes.push([*x0 as f32, *y0 as f32, *x1 as f32 + 1.0, *y1 as f32 + 1.0]);
+                    from.push((li, ci, 0));
+                    per[ci] = vec![Anchor::Centre];
+                }
+                _ => {}
+            }
+        }
+        out.push(per);
+    }
+    // Group touching boxes (union-find).
+    let n = boxes.len();
+    let mut parent: Vec<usize> = (0..n).collect();
+    fn root(p: &mut [usize], mut i: usize) -> usize {
+        while p[i] != i {
+            p[i] = p[p[i]];
+            i = p[i];
+        }
+        i
+    }
+    const TOUCH: f32 = 1.5;
+    const MIRROR: f32 = 4.0;
+    for i in 0..n {
+        for j in i + 1..n {
+            let (a, b) = (boxes[i], boxes[j]);
+            if a[0] <= b[2] + TOUCH && b[0] <= a[2] + TOUCH && a[1] <= b[3] + TOUCH && b[1] <= a[3] + TOUCH {
+                let (ri, rj) = (root(&mut parent, i), root(&mut parent, j));
+                if ri != rj {
+                    parent[ri] = rj;
+                }
+            }
+        }
+    }
+    let mut group: HashMap<usize, [f32; 4]> = HashMap::new();
+    for i in 0..n {
+        let r = root(&mut parent, i);
+        let g = group.entry(r).or_insert([f32::MAX, f32::MAX, f32::MIN, f32::MIN]);
+        let b = boxes[i];
+        *g = [g[0].min(b[0]), g[1].min(b[1]), g[2].max(b[2]), g[3].max(b[3])];
+    }
+    // The fight HUD is symmetric: each player's portrait, bar and meters
+    // mirror the other's. Only a group with a mirror image moves, so story
+    // text and captions in the strip stay whole.
+    let strip: Vec<[f32; 4]> = group.values().copied().filter(|g| g[3] <= h * HUD_STRIP).collect();
+    let mirrored = |g: &[f32; 4]| {
+        strip.iter().any(|m| {
+            (m[0] - (w - g[2])).abs() <= MIRROR && (m[2] - (w - g[0])).abs() <= MIRROR
+                && (m[1] - g[1]).abs() <= MIRROR && (m[3] - g[3]).abs() <= MIRROR
+        })
+    };
+    // A fight frame: some piece in the strip and its mirror image (the
+    // meters always match, whatever the portraits and health bars do).
+    let fight = strip.iter().any(|g| (g[0] + g[2]) / 2.0 < w * 0.4 && mirrored(g));
+    for i in 0..n {
+        let g = group[&root(&mut parent, i)];
+        let mid = (g[0] + g[2]) / 2.0;
+        let a = if g[3] > h * HUD_STRIP || !fight {
+            Anchor::Centre
+        } else if mid < w * 0.4 && g[2] < w * 0.5 {
+            Anchor::Left
+        } else if mid > w * 0.6 && g[0] > w * 0.5 {
+            Anchor::Right
+        } else {
+            Anchor::Centre
+        };
+        let (li, ci, k) = from[i];
+        if let Some(slot) = out[li][ci].get_mut(k) {
+            *slot = a;
+        }
+    }
+    out
+}
+
 /// A renderer with its own GPU device and an offscreen output, for
 /// headless runs and tests.
 pub struct Headless {
@@ -860,6 +1200,13 @@ impl Headless {
     pub fn new(scale: u32) -> Result<Headless, String> {
         let scale = scale.max(1);
         Headless::with_output(scale, (NATIVE.0 * scale, NATIVE.1 * scale))
+    }
+
+    /// Renders at `scale` into a picture of `aspect`.
+    pub fn with_aspect(scale: u32, aspect: Aspect) -> Result<Headless, String> {
+        let mut h = Headless::with_output(scale, aspect.output(scale))?;
+        h.renderer.set_aspect(aspect);
+        Ok(h)
     }
 
     /// Renders at `scale` and presents into an output of `size`.
