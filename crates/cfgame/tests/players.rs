@@ -9,7 +9,7 @@ use std::net::{Ipv4Addr, SocketAddrV4};
 use std::time::{Duration, Instant};
 
 fn hello() -> netplay::Hello {
-    netplay::Hello { protocol: netplay::PROTOCOL, build: "test".into(), rom: [1; 32], key: 0 }
+    netplay::Hello { protocol: netplay::PROTOCOL, build: "test".into(), rom: [1; 32], key: 0, name: String::new() }
 }
 
 /// A lobby on loopback (no router, no STUN), in the list as `name`.

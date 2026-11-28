@@ -427,7 +427,7 @@ fn online(args: &Args, m: &mut Machine, exec: &mut dyn Executor, rom: [u8; 32]) 
         eprintln!("cfgame: --host and --join need --script");
         return ExitCode::from(2);
     };
-    let hello = netplay::Hello { protocol: netplay::PROTOCOL, build: env!("CFGAME_BUILD").into(), rom, key: 0 };
+    let hello = netplay::Hello { protocol: netplay::PROTOCOL, build: env!("CFGAME_BUILD").into(), rom, key: 0, name: String::new() };
     let mut lobby = Lobby::new(hello, Some(args.delay), std::env::current_dir().unwrap_or_default());
     let on_loopback = |s: &std::net::UdpSocket| -> Result<std::net::SocketAddrV4, String> {
         Ok(std::net::SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, s.local_addr().map_err(|e| e.to_string())?.port()))

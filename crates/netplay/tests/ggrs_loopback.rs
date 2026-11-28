@@ -117,6 +117,7 @@ fn hello(key: u32) -> Hello {
         build: "loopback".into(),
         rom: [3; 32],
         key,
+        name: String::new(),
     }
 }
 

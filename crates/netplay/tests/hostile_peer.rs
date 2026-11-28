@@ -97,7 +97,7 @@ impl<S: NonBlockingSocket<SocketAddr>> Side<S> {
 }
 
 fn hello(key: u32) -> Hello {
-    Hello { protocol: PROTOCOL, build: "hostile".into(), rom: [9; 32], key }
+    Hello { protocol: PROTOCOL, build: "hostile".into(), rom: [9; 32], key, name: String::new() }
 }
 
 fn connect() -> (Link, Link) {

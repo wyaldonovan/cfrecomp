@@ -40,7 +40,7 @@ use std::time::{Duration, Instant};
 use crate::code::JoinCode;
 
 /// Handshake and packet format version. Bump when either changes.
-pub const PROTOCOL: u16 = 1;
+pub const PROTOCOL: u16 = 2;
 
 const TAG_HELLO: u8 = 0x01;
 const TAG_HELLO_ACK: u8 = 0x02;
@@ -78,6 +78,9 @@ pub struct Hello {
     pub rom: [u8; 32],
     /// The session key from the join code.
     pub key: u32,
+    /// The player's name, shown to the other player (at most 64 bytes
+    /// are sent; the other side cleans it).
+    pub name: String,
 }
 
 /// Where the handshake is, for the menu to show.
@@ -100,6 +103,7 @@ struct Wire {
     echo: u32,
     rom: [u8; 32],
     build: Vec<u8>,
+    name: Vec<u8>,
 }
 
 fn encode_hello(me: &Hello, ack: bool, stamp: u32, echo: u32) -> Vec<u8> {
@@ -114,6 +118,13 @@ fn encode_hello(me: &Hello, ack: bool, stamp: u32, echo: u32) -> Vec<u8> {
     b.extend_from_slice(&me.rom);
     b.push(build.len() as u8);
     b.extend_from_slice(build);
+    // The name, cut at a character boundary within 64 bytes.
+    let mut end = me.name.len().min(64);
+    while !me.name.is_char_boundary(end) {
+        end -= 1;
+    }
+    b.push(end as u8);
+    b.extend_from_slice(&me.name.as_bytes()[..end]);
     b
 }
 
@@ -138,6 +149,7 @@ fn decode_hello(p: &[u8]) -> Option<Wire> {
         echo: 0,
         rom: [0; 32],
         build: Vec::new(),
+        name: Vec::new(),
     };
     if protocol != PROTOCOL {
         return Some(w);
@@ -150,6 +162,10 @@ fn decode_hello(p: &[u8]) -> Option<Wire> {
     w.rom.copy_from_slice(&p[15..47]);
     let n = p[47] as usize;
     w.build = p.get(HELLO_FIXED..HELLO_FIXED + n)?.to_vec();
+    if let Some(&len) = p.get(HELLO_FIXED + n) {
+        let at = HELLO_FIXED + n + 1;
+        w.name = p.get(at..at + (len as usize).min(64)).map(<[u8]>::to_vec).unwrap_or_default();
+    }
     Some(w)
 }
 
@@ -465,6 +481,8 @@ pub struct Connecting {
     /// Host only: joiner addresses from a reply code.
     given: Vec<SocketAddr>,
     ping: Option<u32>,
+    /// The other player's name, from their Hello.
+    peer_name: Option<String>,
     next_send: Instant,
     connected: bool,
     failed: Option<String>,
@@ -513,6 +531,7 @@ impl Connecting {
             candidates: Vec::new(),
             given: Vec::new(),
             ping: None,
+            peer_name: None,
             next_send: now,
             connected: false,
             failed: None,
@@ -690,6 +709,9 @@ impl Connecting {
         }
 
         // From here the packet is from the other player of this session.
+        if mismatch(&self.me, &w).is_none() && !w.name.is_empty() {
+            self.peer_name = Some(crate::nostr::lobby::clean_name(&String::from_utf8_lossy(&w.name)));
+        }
         if let Some(why) = mismatch(&self.me, &w) {
             // Answer anyway so the other side learns the reason too.
             let ack = encode_hello(&self.me, true, self.stamp(), w.stamp);
@@ -747,6 +769,7 @@ impl Connecting {
             me: self.me,
             start: self.start,
             ping: self.ping,
+            peer_name: self.peer_name,
             peer_left: Default::default(),
             buf: self.buf,
             guard: GgrsGuard::new(),
@@ -763,6 +786,7 @@ pub struct Link {
     me: Hello,
     start: Instant,
     ping: Option<u32>,
+    peer_name: Option<String>,
     peer_left: std::sync::Arc<std::sync::atomic::AtomicBool>,
     buf: Vec<u8>,
     guard: GgrsGuard,
@@ -803,6 +827,11 @@ impl Link {
     /// a session.
     pub fn left_flag(&self) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
         self.peer_left.clone()
+    }
+
+    /// The other player's name, if they sent one.
+    pub fn peer_name(&self) -> Option<String> {
+        self.peer_name.clone()
     }
 
     /// The other player's address, as GGRS should know it.
@@ -922,6 +951,7 @@ mod tests {
             build: "test-build-1".into(),
             rom: [7; 32],
             key,
+            name: String::new(),
         }
     }
 
@@ -933,6 +963,26 @@ mod tests {
     fn closed_port() -> u16 {
         let s = UdpSocket::bind("127.0.0.1:0").unwrap();
         port_of(&s)
+    }
+
+    /// Each side learns the other's player name in the handshake (cleaned:
+    /// printable, at most 16 characters).
+    #[test]
+    fn names_are_exchanged() {
+        let hs = bind_any().unwrap();
+        let hp = port_of(&hs);
+        let mut me = hello(9);
+        me.name = "Alice".into();
+        let mut h = host(hs, me);
+        let mut them = hello(0);
+        them.name = "Bob\u{7}\u{202e}ByTheWayThisIsMuchTooLong".into();
+        let mut j = join(bind_any().unwrap(), &code_for(hp, 9), them);
+        let (sh, sj) = drive(&mut h, &mut j, Duration::from_secs(5));
+        assert_eq!((sh, sj), (Status::Connected, Status::Connected));
+        let (hl, jl) = (h.into_link().unwrap(), j.into_link().unwrap());
+        assert_eq!(jl.peer_name().as_deref(), Some("Alice"));
+        let bob = hl.peer_name().unwrap();
+        assert!(bob.starts_with("Bob") && bob.chars().count() <= 16 && !bob.chars().any(|c| c.is_control()), "{bob:?}");
     }
 
     fn code_for(host_port: u16, key: u32) -> JoinCode {

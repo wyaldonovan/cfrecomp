@@ -816,7 +816,7 @@ impl ApplicationHandler for App {
 pub fn run(opts: Options) -> Result<(), String> {
     let el = EventLoop::new().map_err(|e| e.to_string())?;
     let lobby = crate::lobby::Lobby::new(
-        netplay::Hello { protocol: netplay::PROTOCOL, build: env!("CFGAME_BUILD").into(), rom: [0; 32], key: 0 },
+        netplay::Hello { protocol: netplay::PROTOCOL, build: env!("CFGAME_BUILD").into(), rom: [0; 32], key: 0, name: String::new() },
         (!opts.settings.online.auto_delay).then_some(opts.settings.online.input_delay as usize),
         opts.settings_path.parent().map(|p| p.to_path_buf()).unwrap_or_default(),
     );

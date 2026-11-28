@@ -7,7 +7,7 @@ use std::net::{Ipv4Addr, SocketAddrV4};
 use std::time::{Duration, Instant};
 
 fn hello(rom: u8) -> netplay::Hello {
-    netplay::Hello { protocol: netplay::PROTOCOL, build: "test".into(), rom: [rom; 32], key: 0 }
+    netplay::Hello { protocol: netplay::PROTOCOL, build: "test".into(), rom: [rom; 32], key: 0, name: String::new() }
 }
 
 fn dir() -> std::path::PathBuf {

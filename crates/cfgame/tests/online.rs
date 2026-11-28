@@ -177,7 +177,7 @@ fn two_games_meet_in_the_lobby_and_play() {
     let relay = FakeRelay::start();
     let lobby = |name: &str| {
         let mut l = Lobby::new(
-            netplay::Hello { protocol: netplay::PROTOCOL, build: "test".into(), rom: rom().identity(), key: 0 },
+            netplay::Hello { protocol: netplay::PROTOCOL, build: "test".into(), rom: rom().identity(), key: 0, name: String::new() },
             Some(2),
             std::env::temp_dir(),
         );

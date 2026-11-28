@@ -127,26 +127,45 @@ pub fn public_addr(
 /// keeps the router's mapping for the socket alive while a player waits
 /// (routers forget idle UDP mappings after 30 s or so; every 15 s is
 /// plenty). The answer, when it comes, is ignored by the handshake and by
-/// the link. The server's address is looked up once and then remembered,
-/// so only the first call can wait on DNS.
+/// the link. It never waits: the server's address is looked up once on a
+/// background thread (DNS can take seconds) and remembered; calls before
+/// it is known send nothing.
 pub fn keepalive(sock: &UdpSocket) {
-    static RESOLVED: std::sync::Mutex<Option<SocketAddr>> = std::sync::Mutex::new(None);
-    let cached = *RESOLVED.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(addr) = cached {
-        send_request(sock, addr);
-        return;
+    static CACHE: std::sync::OnceLock<Lookup> = std::sync::OnceLock::new();
+    let cache = CACHE.get_or_init(|| Lookup::new(STUN_SERVERS.iter().map(|s| s.to_string()).collect()));
+    keepalive_with(sock, cache);
+}
+
+/// A STUN server address being looked up in the background.
+struct Lookup {
+    servers: Vec<String>,
+    addr: std::sync::Arc<std::sync::Mutex<Option<SocketAddr>>>,
+    started: std::sync::atomic::AtomicBool,
+}
+
+impl Lookup {
+    fn new(servers: Vec<String>) -> Lookup {
+        Lookup { servers, addr: Default::default(), started: Default::default() }
     }
-    if let Some(addr) = resolve_first(STUN_SERVERS) {
-        *RESOLVED.lock().unwrap_or_else(|e| e.into_inner()) = Some(addr);
-        send_request(sock, addr);
+
+    /// The address if known; otherwise starts the lookup (once).
+    fn get(&self) -> Option<SocketAddr> {
+        let known = *self.addr.lock().unwrap_or_else(|e| e.into_inner());
+        if known.is_none() && !self.started.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            let (servers, slot) = (self.servers.clone(), self.addr.clone());
+            std::thread::spawn(move || {
+                let names: Vec<&str> = servers.iter().map(String::as_str).collect();
+                let found = resolve_first(&names);
+                *slot.lock().unwrap_or_else(|e| e.into_inner()) = found;
+            });
+        }
+        known
     }
 }
 
-#[cfg(test)]
-/// [`keepalive`] with a chosen server list and no remembering. True if a
-/// request was sent.
-fn keepalive_to(sock: &UdpSocket, servers: &[&str]) -> bool {
-    match resolve_first(servers) {
+/// [`keepalive`] with a given lookup. True if a request was sent.
+fn keepalive_with(sock: &UdpSocket, lookup: &Lookup) -> bool {
+    match lookup.get() {
         Some(addr) => send_request(sock, addr),
         None => false,
     }
@@ -468,19 +487,28 @@ mod tests {
         let server_addr = server.local_addr().unwrap().to_string();
         let client = UdpSocket::bind("127.0.0.1:0").unwrap();
         client.set_nonblocking(true).unwrap();
-        let started = Instant::now();
-        assert!(keepalive_to(
-            &client,
-            &["no-such-host.invalid:3478", &server_addr]
-        ));
-        assert!(started.elapsed() < Duration::from_secs(2));
+        // The first name does not resolve (slowly, on some networks): no
+        // call may wait for that; a later one sends once the second is known.
+        let lookup = Lookup::new(vec!["no-such-host.invalid:3478".into(), server_addr.clone()]);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let started = Instant::now();
+            let sent = keepalive_with(&client, &lookup);
+            assert!(started.elapsed() < Duration::from_millis(50), "a keepalive waited {:?}", started.elapsed());
+            if sent {
+                break;
+            }
+            assert!(Instant::now() < deadline, "never sent");
+            std::thread::sleep(Duration::from_millis(20));
+        }
         let mut buf = [0u8; 64];
         let (n, from) = server.recv_from(&mut buf).unwrap();
         assert_eq!(n, 20);
         assert_eq!(&buf[0..2], &BINDING_REQUEST.to_be_bytes());
         assert_eq!(&buf[4..8], &MAGIC.to_be_bytes());
         assert_eq!(from, client.local_addr().unwrap());
-        assert!(!keepalive_to(&client, &["no-such-host.invalid:3478"]));
+        let bad = Lookup::new(vec!["no-such-host.invalid:3478".into()]);
+        assert!(!keepalive_with(&client, &bad), "an unknown server: nothing sent, no wait");
     }
 
     #[test]
