@@ -962,8 +962,8 @@ pub fn run(opts: Options) -> Result<(), String> {
         keys: KeySet::default(),
         held: KeySet::default(),
         // A checkout with CRLF line endings would end each layout with
-        // "platform:Windows", which matches nothing: strip them.
-        gilrs: gilrs::GilrsBuilder::new().add_mappings(&CONTROLLER_DB.replace('', "")).build().ok(),
+        // "platform:Windows\r", which matches nothing: strip them.
+        gilrs: gilrs::GilrsBuilder::new().add_mappings(&CONTROLLER_DB.replace('\r', "")).build().ok(),
         rest: Default::default(),
         seen_pads: Vec::new(),
         next_frame: Instant::now(),
