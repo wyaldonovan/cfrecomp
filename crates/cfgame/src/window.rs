@@ -690,10 +690,11 @@ impl App {
         };
         let view = tex.texture.create_view(&Default::default());
         let mut enc = gpu.device.create_command_encoder(&Default::default());
-        // With move lists over the wide picture's sides, the fight HUD stays
-        // in the middle; without them it goes out to the corners.
-        let lists_on = self.settings.game.move_lists && self.fighters.iter().any(Option::is_some);
-        gpu.renderer.set_hud(if lists_on { render::Hud::Centre } else { render::Hud::Edges });
+        // The fight HUD stays where the game put it, in the 4:3 middle, with
+        // or without move lists: render::Hud::Edges moves it out to the
+        // corners, but it falls back to the middle whenever a combo banner
+        // touches the HUD, so the HUD would jump about.
+        gpu.renderer.set_hud(render::Hud::Centre);
         match (out, &self.last) {
             (Some(o), _) => gpu.renderer.draw_frame(&o.draws, &o.vi, &o.fb, &mut enc, &view, gpu.config.format, (w, h)),
             (None, Some((vi, fb))) => gpu.renderer.draw_frame(&[], vi, fb, &mut enc, &view, gpu.config.format, (w, h)),

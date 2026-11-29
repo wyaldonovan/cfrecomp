@@ -1,0 +1,11 @@
+# vs_match checkpoints, 4:3 at scale 2: FNV-1a of the RGBA pixels, from the
+# renderer before 16:9 (cfrecomp-online 9b41cb0b screenshots).
+adapter NVIDIA GeForce RTX 2080 Ti
+select dfffaa0d3709015c
+arena_intro 05f7648a694e06cb
+fight 8977c7f470d8ef4d
+first_hits 401927d61f1a5ddc
+late_fight 4dd1d39310330f21
+knockout 1138690bcd975b73
+you_win 58e2bcd0eaa7405a
+select_again cbcea35cf9114816

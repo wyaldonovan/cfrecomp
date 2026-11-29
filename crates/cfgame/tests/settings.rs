@@ -21,7 +21,7 @@ fn defaults_when_missing() {
     assert_eq!(s, Settings::default());
     assert!(notices.is_empty(), "{notices:?}");
     assert_eq!(s.video.scale, Scale::Fixed(2));
-    assert_eq!(s.video.aspect, Aspect::Bars);
+    assert_eq!(s.video.aspect, Aspect::Wide, "the game is natively 16:9");
     assert_eq!(s.video.filter, Filter::Game);
     assert!(s.video.vsync);
     assert_eq!(s.video.window, WindowMode::Windowed);

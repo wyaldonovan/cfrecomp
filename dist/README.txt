@@ -56,8 +56,11 @@ that line to whoever gave you this game.
 All the secret fighters are available from the start: at character
 select, move to a "?" box and press R to cycle through them.
 
-The black bars beside the picture show every move of both fighters during
-a fight (Esc > Game to turn that off).
+The game fills a 16:9 screen, showing more of each arena than the
+original 4:3 picture (Esc > Video > Picture chooses 16:9 or 4:3; online
+play works the same whichever each player picks). During a fight, panels
+over the picture's sides show every move of both fighters (in 4:3, the
+black bars beside the picture do); Esc > Game turns them off.
 
 
 PLAYING ONLINE: THE PLAYER LIST

@@ -70,7 +70,7 @@ pub struct Video {
 
 impl Default for Video {
     fn default() -> Self {
-        Video { scale: Scale::Fixed(2), aspect: Aspect::Bars, filter: Filter::Game, vsync: true, window: WindowMode::Windowed }
+        Video { scale: Scale::Fixed(2), aspect: Aspect::Wide, filter: Filter::Game, vsync: true, window: WindowMode::Windowed }
     }
 }
 

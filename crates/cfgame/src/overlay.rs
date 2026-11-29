@@ -187,7 +187,7 @@ impl Menu {
                         ui.label("At character select, put the cursor on a \"?\" box and press R to pick a secret fighter.");
                         ui.add_space(8.0);
                         ui.checkbox(&mut s.game.move_lists, "Move lists in the side bars");
-                        ui.label("In a fight, each fighter's moves fill the black bar on its player's side (a window wider than the picture, Bars aspect).");
+                        ui.label("In a fight, each fighter's moves fill the black bar on its player's side (16:9: over the picture's sides; 4:3: in the black bars of a window wider than the picture).");
                     }
                     Page::Online => action = self.online_page(ui, &mut s),
                     Page::Text => {
@@ -487,9 +487,9 @@ impl Menu {
             ui.end_row();
             ui.label("Picture");
             ui.horizontal(|ui| {
+                ui.selectable_value(&mut v.aspect, Aspect::Wide, "16:9");
                 ui.selectable_value(&mut v.aspect, Aspect::Bars, "4:3");
                 ui.selectable_value(&mut v.aspect, Aspect::Stretch, "Stretch");
-                ui.selectable_value(&mut v.aspect, Aspect::Wide, "16:9");
             });
             ui.end_row();
             ui.label("Filtering");
