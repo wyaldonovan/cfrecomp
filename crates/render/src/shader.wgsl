@@ -110,6 +110,9 @@ fn fs(i: VOut) -> @location(0) vec4<f32> {
 // Presenting: a full-screen triangle sampling a rectangle of the source.
 struct Blit {
     rect: vec4<f32>, // u0, v0, u1, v1
+    // x: the width (in u) of each side band faded towards black at the
+    // picture's edges; 0 for none.
+    fade: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> b: Blit;
@@ -133,5 +136,10 @@ fn blit_vs(@builtin(vertex_index) idx: u32) -> BOut {
 
 @fragment
 fn blit_fs(i: BOut) -> @location(0) vec4<f32> {
-    return vec4<f32>(textureSampleLevel(src, src_smp, i.uv, 0.0).rgb, 1.0);
+    let c = textureSampleLevel(src, src_smp, i.uv, 0.0).rgb;
+    var k = 1.0;
+    if (b.fade.x > 0.0) {
+        k = smoothstep(0.0, b.fade.x, min(i.uv.x, 1.0 - i.uv.x));
+    }
+    return vec4<f32>(c * k, 1.0);
 }

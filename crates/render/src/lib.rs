@@ -24,6 +24,37 @@ const MAX_TEXTURES: usize = 1024;
 /// The size the VI shows: the game draws 320x240.
 pub const NATIVE: (u32, u32) = (320, 240);
 
+/// Arenas whose scenery ends inside the wide view when the camera is at one
+/// end (the game's own 4:3 picture already shows black there, the wide one
+/// more of it), known by textures only their scenery uses: the cave, the
+/// Fiery Furnace and Santa's Toy Factory. In these the wide picture's side
+/// bands fade to black towards its edges, so the void reads as shadow.
+/// Keys are [`rsp_gfx::TextureRef::key`]: hashes of decoded texels, the
+/// same on every machine.
+pub const EDGE_LIMITED: &[u64] = &[
+    // The cave.
+    0x220340FF511D5509,
+    0x226E25085BE21BBF,
+    0x42D86E7043AA2A87,
+    0xA3E38CD0D108CE7C,
+    0xDCFEC80620AA2AC2,
+    0xF7F79912ECE971B7,
+    // The Fiery Furnace.
+    0x0BB16869A40300F8,
+    0x0C9433C9BD9294E4,
+    0x3A07B1CFBC702D7B,
+    0x3C8F8749C482FE07,
+    0x4976B181374800FF,
+    0x66384489F789926C,
+    // Santa's Toy Factory.
+    0x08D5AABC0B6260D3,
+    0x18D264E044893317,
+    0x19A0168CD05A84C3,
+    0x1A9C49348A0A92A4,
+    0x22935C9D7C32B7E4,
+    0x28F891D414BA5BB1,
+];
+
 /// The HUD strip [`Hud::Edges`] moves: the top part of the picture, as a
 /// share of its height (the fight HUD ends at row 63 of 240, "YOU WIN!"
 /// reaches row 90).
@@ -77,10 +108,15 @@ impl Aspect {
         }
     }
 
-    /// The picture size at `scale` times native height.
+    /// The picture size at `scale` times native height (the width rounded
+    /// down, as [`viewport_for`] fits it).
     pub fn output(self, scale: u32) -> (u32, u32) {
         let h = NATIVE.1 * scale.max(1);
-        ((h as f32 * self.ratio()).round() as u32, h)
+        let (n, d) = match self {
+            Aspect::Native => (4, 3),
+            Aspect::Wide => (16, 9),
+        };
+        (h * n / d, h)
     }
 }
 
@@ -99,7 +135,8 @@ pub fn viewport_for(window: (u32, u32), stretch: bool, aspect: Aspect) -> Option
     };
     let (vw, vh) = if stretch {
         (w, h)
-    } else if w as u64 * d > h as u64 * n {
+    } else if h as u64 * n / d <= w as u64 {
+        // Full height when its width (rounded down) fits.
         ((h as u64 * n / d) as u32, h)
     } else {
         (w, (w as u64 * d / n) as u32)
@@ -223,6 +260,9 @@ pub struct Renderer {
     hud: Hud,
     /// This frame drew perspective geometry (for [`Hud::Edges`]).
     frame_has_3d: bool,
+    /// This frame is in an arena whose scenery ends inside the wide view
+    /// (see [`EDGE_LIMITED`]): the side bands fade to black.
+    fade_sides: bool,
     text: text::TextRenderer,
     text_on: bool,
 }
@@ -294,11 +334,11 @@ impl Renderer {
             entries: &[
                 wgpu::BindGroupLayoutEntry {
                     binding: 0,
-                    visibility: wgpu::ShaderStages::VERTEX,
+                    visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
                         has_dynamic_offset: false,
-                        min_binding_size: NonZeroU64::new(16),
+                        min_binding_size: NonZeroU64::new(32),
                     },
                     count: None,
                 },
@@ -327,7 +367,7 @@ impl Renderer {
         });
         let blit_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("blit rect"),
-            size: 16,
+            size: 32,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -359,6 +399,7 @@ impl Renderer {
             aspect: Aspect::Native,
             hud: Hud::Centre,
             frame_has_3d: false,
+            fade_sides: false,
             text: text::TextRenderer::new(text::default_table()),
             text_on: false,
         };
@@ -520,13 +561,16 @@ impl Renderer {
         let height = (width * 3 / 4).max(1);
         // Only the screen-sized images widen; anything smaller is drawn
         // as the game drew it.
-        let full_w = if self.aspect == Aspect::Wide && width >= NATIVE.0 {
-            height as f32 * Aspect::Wide.ratio()
+        // The wide target is exactly the wide picture's pixels, so presenting
+        // it does not resample.
+        let pw = if self.aspect == Aspect::Wide && width >= NATIVE.0 {
+            height * self.scale * 16 / 9
         } else {
-            width as f32
+            width * self.scale
         };
+        let full_w = pw as f32 / self.scale as f32;
         let margin = (full_w - width as f32) / 2.0;
-        let (pw, ph) = ((full_w * self.scale as f32).round() as u32, height * self.scale);
+        let ph = height * self.scale;
         let usage = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING;
         let color = self.device.create_texture(&texture_desc("framebuffer", pw, ph, TARGET_FORMAT, usage));
         let depth = self.device.create_texture(&texture_desc("depth", pw, ph, DEPTH_FORMAT, usage));
@@ -663,11 +707,17 @@ impl Renderer {
             .iter()
             .flat_map(|l| &l.cmds)
             .any(|c| matches!(c, DrawCmd::Tris { state, .. } if state.persp));
+        self.fade_sides = self.aspect == Aspect::Wide
+            && lists.iter().flat_map(|l| &l.cmds).any(|c| {
+                matches!(c, DrawCmd::Tris { state, .. }
+                    if state.persp && state.tex.as_ref().is_some_and(|t| EDGE_LIMITED.contains(&t.key)))
+            });
         let mut verts: Vec<Vert> = Vec::new();
         let mut params: Vec<Params> = Vec::new();
         let mut ops: Vec<Op> = Vec::new();
         let mut cur: Option<usize> = None;
-        let anchors = if self.aspect == Aspect::Wide && self.hud == Hud::Edges && self.frame_has_3d {
+        // Where the sides fade, the HUD stays in the middle, clear of them.
+        let anchors = if self.aspect == Aspect::Wide && self.hud == Hud::Edges && self.frame_has_3d && !self.fade_sides {
             hud_anchors(lists)
         } else {
             Vec::new()
@@ -911,7 +961,7 @@ impl Renderer {
             let depth_load = if t.fresh || t.clear_depth { wgpu::LoadOp::Clear(1.0) } else { wgpu::LoadOp::Load };
             t.fresh = false;
             t.clear_depth = false;
-            let (tw, th) = ((t.full_w * scale as f32).round() as u32, t.height * scale);
+            let (tw, th) = ((t.full_w * scale as f32).round() as u32, t.height * scale); // exact: full_w is pw / scale
             let t = &self.targets[ti];
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("n64 draw"),
@@ -966,15 +1016,16 @@ impl Renderer {
         out_size: (u32, u32),
     ) {
         // The source, its rectangle, and whether it is wide.
-        let src: Option<(wgpu::TextureView, [f32; 4], bool)> = if vi.format == 0 {
+        let src: Option<(wgpu::TextureView, [f32; 8], bool)> = if vi.format == 0 {
             None
         } else if let Some(t) = self.targets.iter().find(|t| vi.origin >= t.addr && vi.origin < t.addr + t.width * t.height * t.bpp) {
             let row = ((vi.origin - t.addr) / (t.width * t.bpp)) as f32;
             let w = if vi.width == 0 { t.width } else { vi.width.min(t.width) };
             let right = if t.margin > 0.0 { 1.0 } else { w as f32 / t.width as f32 };
-            Some((t.view.clone(), [0.0, row / t.height as f32, right, 1.0], t.margin > 0.0))
+            let fade = if t.margin > 0.0 && self.fade_sides { t.margin / t.full_w } else { 0.0 };
+            Some((t.view.clone(), [0.0, row / t.height as f32, right, 1.0, fade, 0.0, 0.0, 0.0], t.margin > 0.0))
         } else if !fb.is_empty() {
-            self.fb_view(vi, fb).map(|v| (v, [0.0, 0.0, 1.0, 1.0], false))
+            self.fb_view(vi, fb).map(|v| (v, [0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0], false))
         } else {
             None
         };
@@ -1194,6 +1245,8 @@ pub struct Headless {
     pub renderer: Renderer,
     out: wgpu::Texture,
     size: (u32, u32),
+    /// The GPU's name: pixel-exact comparisons hold on one GPU and driver.
+    pub adapter: String,
 }
 
 impl Headless {
@@ -1229,7 +1282,8 @@ impl Headless {
             wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
         ));
         let renderer = Renderer::new(&device, &queue, scale);
-        Ok(Headless { device, queue, renderer, out, size })
+        let adapter = adapter.get_info().name;
+        Ok(Headless { device, queue, renderer, out, size, adapter })
     }
 
     /// Draws one frame's lists and presents it into the output.

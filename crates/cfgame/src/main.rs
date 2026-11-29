@@ -427,7 +427,7 @@ fn draw_dump(lists: &[rsp_gfx::DrawList], checkpoint: &str) {
                 b[2],
                 b[1],
                 b[3],
-                st.tex.as_ref().map(|t| format!("{}x{}", t.width, t.height)).unwrap_or("-".into()),
+                st.tex.as_ref().map(|t| format!("{}x{}#{:016X}", t.width, t.height, t.key)).unwrap_or("-".into()),
                 st.scissor,
                 (st.other_h >> 20) & 3
             );
