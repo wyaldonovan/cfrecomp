@@ -258,3 +258,21 @@ fn players_settings_default_save_and_check() {
     assert!(notices.iter().any(|n| n.contains("players.relays")), "{notices:?}");
     assert!(notices.iter().any(|n| n.contains("players.key")), "{notices:?}");
 }
+
+/// Settings saved before 16:9 existed say 4:3 ("Bars", the old default):
+/// they move to 16:9 once. A 4:3 picture chosen since is kept.
+#[test]
+fn old_settings_move_to_16_9_once() {
+    use cfgame::settings::Aspect;
+    assert_eq!(Settings::default().video.aspect, Aspect::Wide);
+    let p = temp("oldaspect", Some("[video]\naspect = \"Bars\"\n"));
+    let (s, notices) = Settings::load(&p);
+    assert!(notices.is_empty(), "{notices:?}");
+    assert_eq!(s.video.aspect, Aspect::Wide, "a pre-16:9 file moves to 16:9");
+    // Saved again (now marked as knowing 16:9), a chosen 4:3 stays 4:3.
+    let mut s = s;
+    s.video.aspect = Aspect::Bars;
+    let p = temp("chosen43", None);
+    s.save(&p).unwrap();
+    assert_eq!(Settings::load(&p).0.video.aspect, Aspect::Bars);
+}

@@ -10,12 +10,18 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use toml::{Table, Value};
 
-#[derive(Clone, Debug, PartialEq, Default, Serialize, Deserialize)]
+/// The settings file's format: 2 since the 16:9 picture (a file without a
+/// version is older, and its 4:3 default moves to 16:9 once).
+pub const SETTINGS_VERSION: u32 = 2;
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     /// The player's ROM, remembered after the first run.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rom: Option<PathBuf>,
+    /// The format this file was written in (see `SETTINGS_VERSION`).
+    pub version: u32,
     pub video: Video,
     pub audio: Audio,
     pub controls: Controls,
@@ -23,6 +29,22 @@ pub struct Settings {
     pub online: Online,
     pub players: Players,
     pub game: Game,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings {
+            rom: None,
+            version: SETTINGS_VERSION,
+            video: Video::default(),
+            audio: Audio::default(),
+            controls: Controls::default(),
+            text: Text::default(),
+            online: Online::default(),
+            players: Players::default(),
+            game: Game::default(),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -261,8 +283,10 @@ impl Settings {
             }
         };
         let n = &mut notices;
-        unknown(&t, "", &["rom", "video", "audio", "controls", "text", "game", "online", "players"], n);
+        unknown(&t, "", &["rom", "version", "video", "audio", "controls", "text", "game", "online", "players"], n);
         field(&t, "", "rom", &mut s.rom, |_| true, n);
+        let mut written_in = 1;
+        field(&t, "", "version", &mut written_in, |_| true, n);
         if let Some(v) = section(&t, "video", n) {
             unknown(v, "video", &["scale", "aspect", "filter", "vsync", "window"], n);
             field(v, "video", "scale", &mut s.video.scale, |x| !matches!(x, Scale::Fixed(k) if !(1..=8).contains(k)), n);
@@ -335,6 +359,11 @@ impl Settings {
             unknown(x, "text", &["replace"], n);
             field(x, "text", "replace", &mut s.text.replace, |_| true, n);
         }
+        if written_in < 2 && s.video.aspect == Aspect::Bars {
+            // Written before 16:9 existed, when 4:3 was the default.
+            s.video.aspect = Aspect::Wide;
+        }
+        s.version = SETTINGS_VERSION;
         (s, notices)
     }
 
