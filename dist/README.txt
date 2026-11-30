@@ -1,8 +1,8 @@
 CLAY FIGHTER: SCULPTOR'S CUT - PC VERSION WITH ONLINE PLAY
 ==========================================================
 
-This runs Clay Fighter: Sculptor's Cut (Nintendo 64, USA) on Windows, at
-high resolution, with online play against a friend.
+This runs Clay Fighter: Sculptor's Cut (Nintendo 64, USA) on Windows or
+Linux, at high resolution, with online play against a friend.
 
 The game itself is NOT included. You need your own copy of the ROM file:
 
@@ -27,6 +27,28 @@ GETTING STARTED
 
 Windows 10 or 11, 64-bit, with a graphics card from the last ten years.
 Nothing else to install.
+
+
+ON LINUX
+--------
+
+Use the -linux download (a .tar.gz). Unpack it and run the game from its
+folder:
+
+    tar xf ClayFighter-*-linux.tar.gz
+    cd ClayFighter-*-linux
+    ./cfgame
+
+64-bit x86 Linux with a Vulkan graphics driver (Mesa or NVIDIA), and the
+usual desktop libraries (GTK 3 for the "Choose ROM" window, ALSA or
+PipeWire for sound). Most desktop distributions have all of these.
+
+Controllers: if a pad is not seen, your user may need permission to read
+it (most distributions allow this already; Steam's controller rules or
+adding your user to the "input" group fix it on the rest).
+
+A Windows player and a Linux player can play each other online when both
+downloads come from the same release.
 
 
 CONTROLS
@@ -134,7 +156,7 @@ to set it yourself).
 FILES
 -----
 
-cfgame.exe                  the game
+cfgame.exe (cfgame on Linux) the game
 cfgame.toml                 your settings (created on first run)
 LICENSE.txt                 the licence of this program (MIT)
 THIRD-PARTY-LICENSES.txt    licences of the libraries and fonts it uses

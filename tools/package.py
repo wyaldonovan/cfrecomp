@@ -1,8 +1,11 @@
-"""Builds the player package: out/package/ClayFighter-<build>/ and its zip.
+"""Builds the player package for this computer's system:
+out/package/ClayFighter-<build>-<windows|linux>/ and its archive (a .zip
+on Windows, a .tar.gz on Linux, which keeps the program executable).
 
     python tools/package.py
 
-The folder holds cfgame.exe (release, C runtime linked in), the player
+The folder holds the game (cfgame.exe on Windows, with the C runtime
+linked in; cfgame on Linux), the player
 read-me, this program's licence, and THIRD-PARTY-LICENSES.txt with the
 licence text of every library compiled into the executable and of the
 fonts it embeds. Nothing from the game's ROM is in it.
@@ -19,7 +22,10 @@ import subprocess
 import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-TARGET = "x86_64-pc-windows-msvc"
+LINUX = sys.platform.startswith("linux")
+TARGET = "x86_64-unknown-linux-gnu" if LINUX else "x86_64-pc-windows-msvc"
+SYSTEM = "linux" if LINUX else "windows"
+EXE = "cfgame" if LINUX else "cfgame.exe"
 LICENCE_FILES = re.compile(r"^(LICEN[CS]E|COPYING|NOTICE|UNLICENSE|COPYRIGHT)", re.I)
 # Licences fine to ship in a binary (no copyleft).
 ALLOWED = {"MIT", "Apache-2.0", "BSD-2-Clause", "BSD-3-Clause", "Zlib", "ISC", "Unicode-3.0",
@@ -112,7 +118,7 @@ def main():
     if dirty:
         print("warning: uncommitted changes; this build's ID ends in -dirty.", file=sys.stderr)
     run("cargo", "build", "--release", "-p", "cfgame")
-    exe = os.path.join(ROOT, "target", "release", "cfgame.exe")
+    exe = os.path.join(ROOT, "target", "release", EXE)
     m = re.search(rb"\d+\.\d+\.\d+-[0-9a-f]{12}(?:-dirty)?", open(exe, "rb").read())
     build = m.group(0).decode() if m else "unknown"
     meta = json.loads(subprocess.run(["cargo", "metadata", "--format-version", "1", "--filter-platform", TARGET],
@@ -120,22 +126,23 @@ def main():
     notices, problems = third_party(meta)
     if problems:
         print("licences to check before sharing:", *problems, sep="\n  ", file=sys.stderr)
-    name = f"ClayFighter-{build}"
+    name = f"ClayFighter-{build}-{SYSTEM}"
     dest = os.path.join(ROOT, "out", "package", name)
     shutil.rmtree(dest, ignore_errors=True)
     os.makedirs(dest)
-    shutil.copy2(exe, os.path.join(dest, "cfgame.exe"))
+    shutil.copy2(exe, os.path.join(dest, EXE))
     shutil.copy2(os.path.join(ROOT, "dist", "README.txt"), os.path.join(dest, "README.txt"))
     shutil.copy2(os.path.join(ROOT, "LICENSE"), os.path.join(dest, "LICENSE.txt"))
     with open(os.path.join(dest, "THIRD-PARTY-LICENSES.txt"), "w", encoding="utf-8", newline="\r\n") as f:
         f.write(notices)
-    zip_base = os.path.join(ROOT, "out", "package", name)
-    if os.path.exists(zip_base + ".zip"):
-        os.remove(zip_base + ".zip")
-    shutil.make_archive(zip_base, "zip", os.path.join(ROOT, "out", "package"), name)
+    base = os.path.join(ROOT, "out", "package", name)
+    fmt, ext = ("gztar", ".tar.gz") if LINUX else ("zip", ".zip")
+    if os.path.exists(base + ext):
+        os.remove(base + ext)
+    shutil.make_archive(base, fmt, os.path.join(ROOT, "out", "package"), name)
     print(f"build {build}")
     print(f"folder {dest}")
-    print(f"zip    {zip_base}.zip")
+    print(f"archive {base}{ext}")
     print(f"{len(runtime_packages(meta))} libraries, {len(problems)} licence(s) to check")
 
 
