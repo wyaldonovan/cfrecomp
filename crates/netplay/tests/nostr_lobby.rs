@@ -563,6 +563,22 @@ fn wait_for(secs: u64, mut f: impl FnMut() -> bool) {
     }
 }
 
+/// Publishes in order, 50 at a time, waiting for the relay to have each
+/// batch: a pool keeps at most 100 unsent messages (dropping the oldest),
+/// and on a slow machine its writer falls behind a loop of publishes.
+fn publish_paced(p: &Pool, r: &FakeRelay, events: impl IntoIterator<Item = Event>) {
+    let events: Vec<Event> = events.into_iter().collect();
+    let start = r.received().len();
+    let mut sent = 0;
+    for chunk in events.chunks(50) {
+        for e in chunk {
+            p.publish(e);
+        }
+        sent += chunk.len();
+        wait_for(20, || r.received().len() >= start + sent);
+    }
+}
+
 #[test]
 fn a_flood_of_signals_costs_little_and_is_not_answered() {
     let r = FakeRelay::start();
@@ -577,12 +593,14 @@ fn a_flood_of_signals_costs_little_and_is_not_answered() {
     let before = a.work();
     let n = r.received().len();
     let mut ids = Vec::new();
+    let mut flood = Vec::new();
     for i in 0..300 {
         let plain = serde_json::to_string(&Signal::Accept { id: format!("forged-{i:03}") }).unwrap();
         let e = Event::sign(&k, 21078, vec![vec!["p".into(), ak.clone()]], nip44::encrypt(&k, &ak, &plain).unwrap(), t);
         ids.push(e.id.clone());
-        attacker.publish(&e);
+        flood.push(e);
     }
+    publish_paced(&attacker, &r, flood);
     wait_for(20, || {
         let got = r.received();
         ids.iter().all(|id| got.iter().any(|e| e.id == *id))
@@ -648,18 +666,19 @@ fn with_1000_known_a_new_presence_is_not_parsed() {
     wait_for(10, || attacker.connected() == 1);
     pump(&mut [&mut a], t, |ls, _| ls[0].relays_connected() == 1);
     let keys: Vec<Keys> = (0..1000).map(|_| Keys::generate()).collect();
-    for (i, k) in keys.iter().enumerate() {
-        attacker.publish(&Event::sign(k, 30078, presence_tags(BUILD, t + 120), format!(r#"{{"name":"s{i:04}","status":"busy"}}"#), t));
-    }
+    publish_paced(
+        &attacker,
+        &r,
+        keys.iter().enumerate().map(|(i, k)| Event::sign(k, 30078, presence_tags(BUILD, t + 120), format!(r#"{{"name":"s{i:04}","status":"busy"}}"#), t)),
+    );
     // Known once the last of them changed name (one relay keeps the order).
     let last = &keys[999];
     attacker.publish(&Event::sign(last, 30078, presence_tags(BUILD, t + 120), r#"{"name":"Last","status":"busy"}"#.into(), t + 1));
     pump(&mut [&mut a], t, |ls, _| ls[0].players().iter().any(|p| p.name == "Last"));
     let before = a.work().presences_parsed;
-    for _ in 0..50 {
-        attacker.publish(&presence_of(&Keys::generate(), "Newcomer", t));
-    }
-    attacker.publish(&Event::sign(last, 30078, presence_tags(BUILD, t + 120), r#"{"name":"Later","status":"busy"}"#.into(), t + 2));
+    let mut later: Vec<Event> = (0..50).map(|_| presence_of(&Keys::generate(), "Newcomer", t)).collect();
+    later.push(Event::sign(last, 30078, presence_tags(BUILD, t + 120), r#"{"name":"Later","status":"busy"}"#.into(), t + 2));
+    publish_paced(&attacker, &r, later);
     pump(&mut [&mut a], t, |ls, _| ls[0].players().iter().any(|p| p.name == "Later"));
     assert_eq!(a.work().presences_parsed - before, 1, "only the known player's refresh is parsed: {:?}", a.work());
     attacker.shutdown();
@@ -678,9 +697,7 @@ fn players_we_played_or_challenged_are_listed_first() {
     // 205 others, all sorting before "Zed", push past the 200 listed.
     let attacker = Pool::connect(&[r.url()]);
     let keys: Vec<Keys> = (0..205).map(|_| Keys::generate()).collect();
-    for (i, k) in keys.iter().enumerate() {
-        attacker.publish(&presence_of(k, &format!("Aaa{i:03}"), t));
-    }
+    publish_paced(&attacker, &r, keys.iter().enumerate().map(|(i, k)| presence_of(k, &format!("Aaa{i:03}"), t)));
     let last = keys[204].public_hex();
     wait_for(20, || r.events().iter().any(|e| e.pubkey == last));
     settle(&mut [&mut a, &mut b], t, 1500);
@@ -696,9 +713,7 @@ fn at_most_64_events_are_taken_in_per_tick() {
     let t = t0();
     let attacker = Pool::connect(&[r.url()]);
     let keys: Vec<Keys> = (0..200).map(|_| Keys::generate()).collect();
-    for (i, k) in keys.iter().enumerate() {
-        attacker.publish(&presence_of(k, &format!("p{i:03}"), t));
-    }
+    publish_paced(&attacker, &r, keys.iter().enumerate().map(|(i, k)| presence_of(k, &format!("p{i:03}"), t)));
     wait_for(20, || r.events().len() == 200);
     let mut a = lobby(&r, "Alice");
     a.tick(t); // subscribes: the 200 stored presences come back
@@ -761,12 +776,14 @@ fn hostile_names_are_cleaned() {
 
     // At most 200 listed.
     let mut last = String::new();
+    let mut many = Vec::new();
     for i in 0..210 {
         let k = Keys::generate();
         let content = serde_json::json!({"name": format!("p{i:03}"), "status": "busy"}).to_string();
-        attacker.publish(&Event::sign(&k, 30078, presence_tags(BUILD, t + 120), content, t));
+        many.push(Event::sign(&k, 30078, presence_tags(BUILD, t + 120), content, t));
         last = k.public_hex();
     }
+    publish_paced(&attacker, &r, many);
     let sentinel = Keys::generate();
     attacker.publish(&Event::sign(&sentinel, 30078, presence_tags(BUILD, t + 120), r#"{"name":"Zz","status":"available"}"#.into(), t));
     pump(&mut [&mut a], t, |ls, _| ls[0].players().iter().any(|p| p.key == sentinel.public_hex()));

@@ -1264,7 +1264,7 @@ impl Headless {
 
     /// Renders at `scale` and presents into an output of `size`.
     pub fn with_output(scale: u32, size: (u32, u32)) -> Result<Headless, String> {
-        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
+        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::from_env_or_default());
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::HighPerformance,
             compatible_surface: None,

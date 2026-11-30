@@ -38,9 +38,13 @@ jobs:
 
       - name: Test
         shell: bash
+        # GitHub's machines have no graphics card: Windows draws with
+        # Direct3D 12's software renderer, Linux with Mesa's (lavapipe).
+        env:
+          WGPU_BACKEND: ${{ runner.os == 'Windows' && 'dx12' || 'vulkan' }}
         run: |
           set -o pipefail
-          cargo test --workspace --release 2>&1 | tee test.log
+          cargo test --workspace --release --no-fail-fast 2>&1 | tee test.log
 
       - name: Show what failed
         if: failure()
