@@ -178,7 +178,16 @@ fn late_blocks_still_agree() {
     }
 }
 
+/// Resident memory of this process, in MB (Linux: VmRSS).
+#[cfg(target_os = "linux")]
+fn resident_mb() -> f64 {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    let kb = status.lines().find_map(|l| l.strip_prefix("VmRSS:")).and_then(|v| v.trim().trim_end_matches("kB").trim().parse::<f64>().ok());
+    kb.unwrap_or(0.0) / 1024.0
+}
+
 /// Resident memory of this process, in MB (Windows).
+#[cfg(windows)]
 fn resident_mb() -> f64 {
     #[repr(C)]
     #[derive(Default)]

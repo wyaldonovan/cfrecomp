@@ -86,7 +86,13 @@ code NC2E (`.z64`, `.v64` or `.n64`). Blockbuster can't rent it to you any
 more (there is one store left, in Bend, Oregon, and we checked: no), and
 this repository will not give you one either. Ask and it will politely melt.
 
-Build it (Rust 1.88 or newer, Windows 10/11):
+**Just want to play?** Download the Windows `.zip` or the Linux `.tar.gz`
+from [Releases](../../releases/latest), unpack it, and run `cfgame`. The
+read-me inside covers controllers, online play and Linux details.
+
+**Want to build it?** Rust 1.88 or newer, on Windows 10/11 or 64-bit Linux
+(Linux also needs the ALSA, udev, GTK 3 and xkbcommon development
+packages):
 
 ```
 cargo build --release -p cfgame
