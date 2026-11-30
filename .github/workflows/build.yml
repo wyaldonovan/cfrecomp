@@ -44,7 +44,22 @@ jobs:
           WGPU_BACKEND: ${{ runner.os == 'Windows' && 'dx12' || 'vulkan' }}
         run: |
           set -o pipefail
-          cargo test --workspace --release --no-fail-fast 2>&1 | tee test.log
+          if [ "$RUNNER_OS" = Windows ]; then
+            cargo test --workspace --exclude render --release --no-fail-fast 2>&1 | tee test.log
+          else
+            cargo test --workspace --release --no-fail-fast 2>&1 | tee test.log
+          fi
+
+      # Direct3D 12's software renderer on GitHub's Windows machines crashes
+      # in some drawing tests that pass on real graphics cards (and on Linux
+      # above), so on Windows they only warn.
+      - name: Drawing tests (Windows, software renderer)
+        if: runner.os == 'Windows'
+        continue-on-error: true
+        shell: bash
+        env:
+          WGPU_BACKEND: dx12
+        run: cargo test --release -p render -- --test-threads 1
 
       - name: Show what failed
         if: failure()
