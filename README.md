@@ -1,9 +1,9 @@
 <p align="center">
-  <img src="docs/readme/logo.png" alt="Clay Fighter 63 1/3 logo" width="620">
+  <img src="docs/readme/sculptors-cut-logo.png" alt="Clay Fighter: Sculptor's Cut logo, a clapperboard reading Director Frosty, Take 63 1/3" width="420">
 </p>
 
-<h3 align="center">Sculptor's Cut, recompiled for PC.<br>
-Born of fire. Rebuilt in Rust. Hopefully it won't melt.</h3>
+<h3 align="center">Director: Frosty. Take 63⅓.<br>
+Now playing on PC. Be kind, recompile.</h3>
 
 <p align="center">
   <img src="https://img.shields.io/badge/100%25-CLAY%20CODED-d6311f?style=for-the-badge" alt="100% Clay Coded">
@@ -13,32 +13,36 @@ Born of fire. Rebuilt in Rust. Hopefully it won't melt.</h3>
 </p>
 
 <p align="center">
-  <img src="docs/readme/box-front.jpg" alt="Clay Fighter 63 1/3 North American box art" width="520">
+  <img src="docs/readme/sculptors-cut-box-front.jpg" alt="Clay Fighter: Sculptor's Cut North American box art" width="560">
 </p>
 
-> **WARNING!** Contains no ROM bytes, no textures, no sound effects,
-> and no fighters named Ryu or Ken.
+> **SPECIAL EDITION!** More gameplay! More characters! More humor!
+> No ROM bytes, no textures, no sound effects, and no late fees.
 
 ## What is this?
 
 In 1997 Interplay looked at the Nintendo 64, looked at Street Fighter,
-looked at a tub of modelling clay, and said "yes". The result was
-**ClayFighter 63⅓**: one third of a bit short of a Nintendo 64, which is
-also roughly how the critics scored it. The N64 rental-only
-**Sculptor's Cut** followed in 1998 with extra fighters, and became one of
-the rarest carts on the system.
+looked at a tub of modelling clay, and made **ClayFighter 63⅓**: one third
+of a bit short of a Nintendo 64, which is also roughly how the critics
+scored it. Then, like any director who knows best, they went back to the
+editing room. In 1998 out came **Clay Fighter: Sculptor's Cut**, the
+director's cut: four extra fighters, new moves, new taunts, a calmer
+camera, and a clapperboard on the box signed *Director: Frosty*. You could
+only rent it, at Blockbuster, which is why today it is one of the rarest
+carts on the N64.
 
 **cfrecomp** turns *your own copy* of Sculptor's Cut into a native Windows
 game. The game's own MIPS code is translated to x86-64 at start-up
 (Cranelift, about two seconds), the N64 hardware and Nintendo's libraries
 are rewritten in Rust, and the picture is drawn at whatever resolution your
 monitor can take. It is a recompilation, not a remake: the snowman is the
-real snowman, just reheated.
+real snowman, just reheated. Think of it as the director's cut of the
+director's cut.
 
-The original box promised:
+The box promised:
 
-> *"You might lose lives, you might lose limbs, but there's no reason to
-> lose your sense of humor."*
+> *"Get ready to crumble... You might lose lives, you might lose limbs, but
+> don't lose your sense of humor!"*
 
 We'd like to add: *and with rollback netcode, you won't lose a frame either.*
 
@@ -67,20 +71,20 @@ We'd like to add: *and with rollback netcode, you won't lose a frame either.*
   N64-style USB pads and adapters, and hundreds more from the
   SDL_GameControllerDB. A pad nobody recognises still works: just bind its
   buttons by number.
-- **All the secret fighters from the start.** The box says they are "so
-  famous that a legal gag order prohibits us from revealing their
-  identity". We're under the same order. At character select, move onto a
-  "?" box and press R.
+- **All the secret fighters from the start.** On the subject of secrets,
+  the box says: "we could tell you, but we'd have to kill you". We'd rather
+  not, so: at character select, move onto a "?" box and press R.
 
 <p align="center">
-  <img src="docs/readme/box-back.jpg" alt="Clay Fighter 63 1/3 box back: Get Ready To Crumble!" width="720">
+  <img src="docs/readme/sculptors-cut-box-back.jpg" alt="Clay Fighter: Sculptor's Cut box back: Make It A Blockbuster Fight" width="720">
 </p>
 
-## Get ready to crumble
+## Make it a Blockbuster fight
 
 You need your own dump of **Clay Fighter: Sculptor's Cut (USA)**, product
-code NC2E (`.z64`, `.v64` or `.n64`). This repository will not give you
-one, will not tell you where to find one, and will politely melt if asked.
+code NC2E (`.z64`, `.v64` or `.n64`). Blockbuster can't rent it to you any
+more (there is one store left, in Bend, Oregon, and we checked: no), and
+this repository will not give you one either. Ask and it will politely melt.
 
 Build it (Rust 1.88 or newer, Windows 10/11):
 
@@ -131,11 +135,6 @@ Input delay is picked from the ping (1 to 3 frames) unless you set it.
 Your name and status are public in the list; the relays see your internet
 address like any website does; an opponent gets it only when you play
 them, encrypted to them alone.
-
-<p align="center">
-  <img src="docs/readme/ad-1997.jpg" alt="1997 magazine ad: They have been born of fire, hopefully they won't melt" width="380"><br>
-  <sub>The 1997 magazine ad. Still the best tagline in fighting games.</sub>
-</p>
 
 ## Is it safe to play strangers?
 
@@ -196,14 +195,15 @@ Design notes and plans are in `docs/superpowers/`.
 - **Controller layouts:** SDL_GameControllerDB, zlib licence.
 - **Move data:** compiled from MKKomplete's Sculptor's Cut move list.
 - **ClayFighter, ClayFighter 63⅓ and Sculptor's Cut** are trademarks of
-  their owners. The box art and 1997 ad shown above are Interplay's
-  promotional art, shown to identify the game this project runs; they are
-  not part of the program. Earthworm Jim belongs to his own people, and
+  their owners. The Sculptor's Cut logo and box art shown above are
+  Interplay's, shown to identify the game this project runs; they are not
+  part of the program. Blockbuster is a trademark of its owners and, we
+  assume, still waiting for that cart back. Earthworm Jim belongs to his own people, and
   Boogerman belongs to nobody who will admit it.
 - This project contains no part of the game. It runs the copy you own.
 
 <p align="center">
   <img src="https://img.shields.io/badge/%F0%9F%A4%96-Clay%20Coded%20with%20Claude%20Code-d6311f?style=flat-square" alt="Clay Coded with Claude Code"><br>
   <sub>Sculpted line by line with <a href="https://claude.com/claude-code">Claude Code</a>.
-  No fighters were harmed. One snowman was mildly reheated.</sub>
+  Directed by Frosty. Recut by Claude. No fighters were harmed; one snowman was mildly reheated.</sub>
 </p>
