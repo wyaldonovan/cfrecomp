@@ -1,165 +1,178 @@
-# cfrecomp
+<p align="center">
+  <img src="docs/readme/logo.png" alt="Clay Fighter 63 1/3 logo" width="620">
+</p>
 
-A native Windows build of **Clay Fighter: Sculptor's Cut** (N64, USA) made
-from your own ROM: the game's own code runs, the N64 hardware and Nintendo's
-libraries are replaced in Rust, and the picture is drawn at any resolution.
-Rollback online play is planned (see `docs/superpowers/specs`).
+<h3 align="center">Sculptor's Cut, recompiled for PC.<br>
+Born of fire. Rebuilt in Rust. Hopefully it won't melt.</h3>
 
-Nothing from the game is in this repository: no ROM bytes, no screenshots, no
-sound. You need your own `.z64`, `.v64` or `.n64` dump of the USA release
-(product code NC2E).
+<p align="center">
+  <img src="https://img.shields.io/badge/100%25-CLAY%20CODED-d6311f?style=for-the-badge" alt="100% Clay Coded">
+  <img src="https://img.shields.io/badge/netcode-rollback-f2b632?style=for-the-badge" alt="Rollback netcode">
+  <img src="https://img.shields.io/badge/ROM-bring%20your%20own-3a6fd8?style=for-the-badge" alt="ROM: bring your own">
+  <img src="https://img.shields.io/badge/bloody%20carnage-none-6b3fa0?style=for-the-badge" alt="Bloody carnage: none">
+</p>
 
-## Status
+<p align="center">
+  <img src="docs/readme/box-front.jpg" alt="Clay Fighter 63 1/3 North American box art" width="520">
+</p>
 
-Milestone 3: plays like a finished PC game. Controllers work (both players,
-unplug and replug mid-fight), the picture renders at up to 8x (2560x1920)
-with the game's lettering redrawn sharp from vector fonts, and settings and
-controls live in an Esc menu and are remembered. At start-up the game's code
-is translated to native x86-64 with Cranelift (about 2 seconds) and runs at
-full speed: a fight renders at about 90 frames per second at 4x with sharp
-text. The recompiled game matches the reference interpreter state for state.
+> **WARNING!** Contains no ROM bytes, no textures, no sound effects,
+> and no fighters named Ryu or Ken.
 
-Choices made on purpose:
+## What is this?
 
-- **No compiled code is saved to disk.** The game compiles in memory behind a
-  "Building" screen each time it starts; saving it would need relocatable
-  machine code for a two-second gain.
-- **Arcade mode to the credits is checked by playing it**, not by a script:
-  fixed inputs cannot reliably beat the computer opponents.
-- **The Esc menu pauses the game.** Online play (milestone 5) will need a menu
-  that does not pause a shared match.
-- The clay-dripped display lettering (timer digits, FIGHT!, YOU WIN!) is
-  painted art and stays as the game draws it.
+In 1997 Interplay looked at the Nintendo 64, looked at Street Fighter,
+looked at a tub of modelling clay, and said "yes". The result was
+**ClayFighter 63⅓**: one third of a bit short of a Nintendo 64, which is
+also roughly how the critics scored it. The N64 rental-only
+**Sculptor's Cut** followed in 1998 with extra fighters, and became one of
+the rarest carts on the system.
 
-## Build
+**cfrecomp** turns *your own copy* of Sculptor's Cut into a native Windows
+game. The game's own MIPS code is translated to x86-64 at start-up
+(Cranelift, about two seconds), the N64 hardware and Nintendo's libraries
+are rewritten in Rust, and the picture is drawn at whatever resolution your
+monitor can take. It is a recompilation, not a remake: the snowman is the
+real snowman, just reheated.
 
-Rust 1.88 or newer, on Windows 11.
+The original box promised:
+
+> *"You might lose lives, you might lose limbs, but there's no reason to
+> lose your sense of humor."*
+
+We'd like to add: *and with rollback netcode, you won't lose a frame either.*
+
+## What you get
+
+- **The whole game, native, at full speed.** Arcade, VS, every arena, every
+  Claytality. The recompiled game matches the reference interpreter state
+  for state.
+- **16:9 widescreen.** You see more of each arena on both sides instead of a
+  stretched snowman. 4:3 is one click away for purists.
+- **Up to 8× resolution**, with the game's menu lettering redrawn sharp from
+  vector fonts. The clay-dripped "FIGHT!" stays exactly as gooey as
+  Interplay painted it.
+- **Move lists on screen.** Every special, super, Claytality, throw and
+  taunt for both fighters, with *your* buttons, in panels over the side
+  scenery. You will finally learn what Boogerman's buttons actually do.
+  (You may regret it.)
+- **Online play with rollback netcode** (GGRS). Nobody can pause a match,
+  rematches are one click, and if the two games ever disagree the match
+  stops and writes a report instead of quietly lying to you.
+- **A player list.** Open Esc → Online, see who's around, click
+  **Challenge**. The challenger is player 1 on the left, the challenged
+  player 2 on the right. No accounts, no servers of our own: the list rides
+  on public Nostr relays and the games connect straight to each other.
+- **Every controller we could find.** Xbox, PlayStation, Switch Pro, 8BitDo,
+  N64-style USB pads and adapters, and hundreds more from the
+  SDL_GameControllerDB. A pad nobody recognises still works: just bind its
+  buttons by number.
+- **All the secret fighters from the start.** The box says they are "so
+  famous that a legal gag order prohibits us from revealing their
+  identity". We're under the same order. At character select, move onto a
+  "?" box and press R.
+
+<p align="center">
+  <img src="docs/readme/box-back.jpg" alt="Clay Fighter 63 1/3 box back: Get Ready To Crumble!" width="720">
+</p>
+
+## Get ready to crumble
+
+You need your own dump of **Clay Fighter: Sculptor's Cut (USA)**, product
+code NC2E (`.z64`, `.v64` or `.n64`). This repository will not give you
+one, will not tell you where to find one, and will politely melt if asked.
+
+Build it (Rust 1.88 or newer, Windows 10/11):
 
 ```
 cargo build --release -p cfgame
-```
-
-## Run
-
-```
 target\release\cfgame
 ```
 
-The first time, it asks for your ROM ("Choose ROM...") and checks it: the
-wrong game, another region or a damaged copy is explained in plain words.
-The ROM you choose is remembered. `--rom <path>` plays another ROM for one
-run without changing the remembered one.
+The first time, it asks for your ROM and checks it: the wrong game, the
+wrong region or a damaged copy is explained in plain words. Then it
+recompiles behind a "Building" screen and you're in.
 
-**Esc** opens the menu (the game pauses): Video (resolution 1x to 8x or
-match the window, 4:3 or stretched, texture filtering, windowed, borderless
-or fullscreen, vsync), Audio (volume), Controls, Text (sharp text on or
-off) and Game. Changes apply at once.
+To hand a friend a ready-to-run copy, `python tools/package.py` builds
+`out/package/ClayFighter-<build>.zip`: one `cfgame.exe`, a read-me and the
+licences. Online, both players need the *same* zip (the games compare
+build IDs) and the same ROM dump.
 
-**All characters** are selectable from the start (Game page, on by default):
-at character select, put the cursor on a "?" box and press R to cycle
-through the secret fighters (Boogerman, High Five, Earthworm Jim, Sumo
-Santa).
+## Controls
 
-**Move lists** (Game page, on by default): in a fight, each fighter's moves
-fill the black bar on its player's side of a widescreen window: specials,
-supers, Claytalities, throws and taunts, with inputs as arrows (→ toward the
-opponent) and that player's own buttons. The fighters are read from the
-game's memory; the move data (`crates/cfgame/src/moves.toml`) was compiled
-from MKKomplete's Sculptor's Cut list. Its arrows use Noto Sans Math (OFL,
-`crates/cfgame/fonts`).
+**Esc** (or Back / View on a controller) opens the menu: video, audio,
+controls, online, game options. Everything is rebindable per player.
 
-**Player list** (Esc, then Online): everyone online with the same build is
-listed, with a name of their choosing and a short tag from their key.
-Challenge an available player; they accept or decline on their Online page
-(a notice over the game tells them). On accept the two games connect by
-themselves and play over rollback: the challenger is player 1 (left), the
-challenged player 2 (right). The list lives on public Nostr relays
-(nos.lol, relay.primal.net, offchain.pub, relay.nostr.net): names, tags
-and statuses are public; the relay operators see each player's internet
-address, as any website does; other players get it only when they play,
-encrypted (NIP-44) to the opponent alone. Only the known good USA ROM dump joins the list. *Hide*
-removes a player for good.
+| | Player 1 keyboard |
+|---|---|
+| Move | Arrow keys or W A S D |
+| Punches (weak, medium, strong) | J U I |
+| Kicks (weak, medium, strong) | K L O |
+| Start | Enter |
+| Z / L / R | Space / Q / E |
 
-**Online with a code** (Esc, then Online, then *Play a friend with a code*):
-one player chooses *Host a match* and sends
-the code shown (Copy puts it on the clipboard) to the other, who pastes it
-and chooses *Join*. No server is involved: the two games connect straight
-to each other and check they run the same build and the same ROM. Both
-restart from power-on; the host is player 1 and drives the menus. Each
-player uses their own Player 1 controls. Rollback netcode (GGRS) keeps the
-game responsive; the input delay is chosen from the ping unless set (0 to 4
-frames).
+Player 1 also gets the first controller; player 2 gets the second.
+Offline, Esc pauses. Online, nothing pauses, by design: the clay waits for
+no one.
 
-The host's game asks the router to open its port (UPnP / NAT-PMP / PCP)
-and removes it on quitting. If the routers still keep the two apart, the
-joiner's game shows a *reply code*: the host pastes it, and both games
-reach for each other at once, which gets through most routers.
+## Playing online
 
-- Nobody can pause an online match: Start does nothing during a fight, and
-  the Esc menu does not stop the game (your controller is ignored while it
-  is open).
-- After a fight both players are back at character select: pick again for
-  a rematch. If a session ends (someone leaves, the connection drops),
-  *Rematch* reconnects the same two players with the same code.
-- If the two games ever stop matching, the match stops for both and a
-  `desync-*.txt` report is written beside the game.
-- If players still cannot connect, both are behind strict routers: the
-  host forwards the UDP port the message names.
+**Player list:** Esc → Online, pick a name, challenge someone. They get a
+notice and accept or decline on their Online page; on accept both games
+restart and connect by themselves.
 
-Two instances can play each other headless on one PC, to test:
-`cfgame --rom <rom> --headless --script <file> --host --loopback` prints a
-code; `cfgame --rom <rom> --headless --script <file> --join <code>
---loopback` joins it. Each plays its own player's part of the script and prints checksums.
+**With a code:** Esc → Online → *Play a friend with a code*. One player
+hosts and sends the code (Discord, text, carrier pigeon), the other pastes
+it and joins. The host's game asks the router to open its port (UPnP,
+NAT-PMP, PCP); if the routers still keep you apart, the joiner gets a
+*reply code* for the host, and both games reach for each other at once.
 
-**Controls**, rebindable per player in the menu (click a control, then press
-a key or gamepad button; Esc cancels and always opens the menu):
+Input delay is picked from the ping (1 to 3 frames) unless you set it.
+Your name and status are public in the list; the relays see your internet
+address like any website does; an opponent gets it only when you play
+them, encrypted to them alone.
 
-- Player 1: the keyboard and the first gamepad. Arrows or W A S D move,
-  K = A, J = B, Space = Z, Enter = Start, Q / E = L / R,
-  U I O L = C left / up / right / down.
-- Player 2: the second gamepad (or the keyboard, if you turn it on and bind
-  keys).
-- Gamepads: left stick moves (with a dead zone), right stick is the C
-  buttons, south / west = A / B, triggers = Z, bumpers = L / R.
+<p align="center">
+  <img src="docs/readme/ad-1997.jpg" alt="1997 magazine ad: They have been born of fire, hopefully they won't melt" width="380"><br>
+  <sub>The 1997 magazine ad. Still the best tagline in fighting games.</sub>
+</p>
 
-**Settings** are in `cfgame.toml` beside `cfgame.exe`. You can edit it by
-hand: anything it cannot read falls back to the default, and the menu says
-so the first time it opens. The file is only written when you change a
-setting.
+## Is it safe to play strangers?
 
-Options: `--scale <n>` overrides the resolution for one run.
-`--interpret` runs the reference interpreter instead of the recompiled code
-(about 30 fps); `--verify` checks every recompiled block against the
-interpreter as the game runs (slow; for finding recompiler bugs).
+The question is fair: when your PC talks to someone else's game, that
+someone should never be able to run code on your machine. So:
 
-Headless, for measuring without a window:
+- The recompiled game can only touch the emulated N64's memory. Every
+  native load and store is bounds-checked, and a test throws wild addresses
+  at it to prove it.
+- Everything that arrives from the network (join codes, handshakes, rollback
+  messages, lobby events) goes through parsers that have been fuzzed, and
+  rollback messages are validated before the netcode sees them.
+- Only the known-good USA ROM dump may join the player list, and both
+  sides check they run the same build and ROM before a match starts.
+
+## For the curious
 
 ```
-cfgame --rom <rom> --headless --frames 1000 --shot out\title.png --wav out\title.wav
+crates/
+  n64rom    ROM loading and checks
+  cfinterp  reference MIPS interpreter (the source of truth)
+  cfjit     Cranelift recompiler, checked against the interpreter
+  n64rt     the N64: RDRAM, RSP, audio, video, controllers, snapshots
+  render    the RDP rebuilt on wgpu: high resolution, 16:9, sharp text
+  netplay   join codes, NAT traversal, handshake, Nostr lobby
+  cfgame    the game: window, menus, move lists, online, settings
 ```
 
-`--shot-every <k>` writes a numbered screenshot every k frames;
-`--press <from>-<to>:<hexbits>` holds controller-1 buttons over a frame range.
+Useful flags: `--rom <path>` plays another ROM for one run, `--scale <n>`
+overrides the resolution, `--interpret` runs the reference interpreter,
+`--verify` checks every recompiled block against it as the game runs, and
+`--headless --script <file> --shots <dir>` plays an input script and saves
+screenshots at its checkpoints (scripts live in
+`crates/cfgame/tests/scripts/`; screenshots go in `out/`, which git
+ignores).
 
-`--script <file> --shots <dir>` plays an input script instead and writes a
-screenshot named after each of its checkpoints. The scripts in
-`crates/cfgame/tests/scripts/` cover attract mode, a VS match, arcade's first
-fight and the options pages; the format is described in
-`crates/cfgame/src/script.rs`. Screenshots go in `out/`, which git ignores.
-`--sharp-text` draws screenshots with the vector lettering;
-`--dump-glyphs <dir>` writes the textures drawn as rectangles at the
-checkpoints, for authoring `crates/render/glyphs.toml` (they are the game's,
-so use `build/`).
-The run prints what the game did (instructions, RSP tasks, sound loudness per
-second). `CF_LOG_SP=1` logs RSP tasks, `CF_LOG_TEX=1` texture loads.
-
-## Fonts
-
-`crates/render/fonts/`: Archivo Black (the menu lettering) and Almendra Bold
-Italic (the story lettering), both under the SIL Open Font License; the
-licence texts are beside them.
-
-## Tests
+Tests:
 
 ```
 cargo test --workspace
@@ -167,19 +180,30 @@ set CF_ROM=path\to\your.z64
 cargo test --release -p n64rt -p cfjit -p cfgame -- --ignored --test-threads 1
 ```
 
-The `--ignored` tests run your ROM: boot, controller input, determinism (two
-runs give the same state), exact idle-loop skipping, the recompiled and
-interpreted engines agreeing, verify mode, start-up discovery, speed, the
-scripted sessions through every part of the game, sharp text coverage, and
-the milestone checks. They fail without `CF_ROM`.
+The `--ignored` tests run your ROM: boot, determinism, the recompiler
+agreeing with the interpreter, scripted runs through every part of the
+game, a rollback SyncTest over a full VS match, two games playing each
+other over a deliberately lossy link, and the 16:9 picture.
 
-## Player package
+Design notes and plans are in `docs/superpowers/`.
 
-`python tools/package.py` builds the release game and writes
-`out/package/ClayFighter-<build>/` and its zip: `cfgame.exe` (one file, the
-C runtime linked in, no console window), the player read-me
-(`dist/README.txt`), this project's licence, and `THIRD-PARTY-LICENSES.txt`
-with the licence of every library compiled in and every embedded font.
-Nothing from the ROM is in it; each player points it at their own. Both
-online players must run the same zip (the handshake compares build IDs, so
-build from a committed tree).
+## Credits and the legal clay
+
+- **Code:** MIT licence (see `LICENSE`). Third-party libraries are listed
+  with their licences in every package (`THIRD-PARTY-LICENSES.txt`).
+- **Fonts:** Archivo Black, Almendra and Noto Sans Math, SIL Open Font
+  License; texts beside them.
+- **Controller layouts:** SDL_GameControllerDB, zlib licence.
+- **Move data:** compiled from MKKomplete's Sculptor's Cut move list.
+- **ClayFighter, ClayFighter 63⅓ and Sculptor's Cut** are trademarks of
+  their owners. The box art and 1997 ad shown above are Interplay's
+  promotional art, shown to identify the game this project runs; they are
+  not part of the program. Earthworm Jim belongs to his own people, and
+  Boogerman belongs to nobody who will admit it.
+- This project contains no part of the game. It runs the copy you own.
+
+<p align="center">
+  <img src="https://img.shields.io/badge/%F0%9F%A4%96-Clay%20Coded%20with%20Claude%20Code-d6311f?style=flat-square" alt="Clay Coded with Claude Code"><br>
+  <sub>Sculpted line by line with <a href="https://claude.com/claude-code">Claude Code</a>.
+  No fighters were harmed. One snowman was mildly reheated.</sub>
+</p>
